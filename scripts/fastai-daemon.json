@@ -1,0 +1,33 @@
+{
+  "hosts": ["unix:///run/fastai-docker.sock"],
+  "group": "fastai",
+  "data-root": "__DATA_ROOT__/docker",
+  "exec-root": "/run/fastai-docker",
+  "pidfile": "/run/fastai-docker.pid",
+  "storage-driver": "overlay2",
+  "features": {
+    "containerd-snapshotter": false
+  },
+  "bridge": "br-fastai",
+  "default-address-pools": [
+    {
+      "base": "172.31.0.0/16",
+      "size": 24
+    }
+  ],
+  "iptables": true,
+  "ip-forward": true,
+  "live-restore": true,
+  "exec-opts": ["native.cgroupdriver=systemd"],
+  "runtimes": {
+    "nvidia": {
+      "path": "nvidia-container-runtime",
+      "args": []
+    }
+  },
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "50m",
+    "max-file": "3"
+  }
+}

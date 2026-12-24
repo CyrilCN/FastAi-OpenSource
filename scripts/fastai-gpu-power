@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Root-only GPU power-limit helper for the FastAI panel.
+
+Installed as /usr/local/sbin/fastai-gpu-power and called through a narrow
+sudoers rule. Only integer GPU indices and watt values within the GPU's
+driver-reported min/max are accepted.
+"""
+from __future__ import annotations
+
+import csv
+import json
+import subprocess
+import sys
+
+NVIDIA_SMI = "/usr/bin/nvidia-smi"
+
+
+def die(message: str, code: int = 1) -> None:
+    print(message, file=sys.stderr)
+    raise SystemExit(code)
+
+
+def smi(*args: str, timeout: int = 20) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [NVIDIA_SMI, *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def gpu_indices() -> list[int]:
+    proc = smi("--query-gpu=index", "--format=csv,noheader,nounits")
+    if proc.returncode != 0:
+        die((proc.stderr or proc.stdout or "nvidia-smi failed").strip())
+    result = []
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if line.isdigit():
+            result.append(int(line))
+    return result
+
+
+def query(index: int) -> dict:
+    proc = smi(
+        "-i",
+        str(index),
+        "--query-gpu=index,name,power.limit,power.min_limit,power.max_limit",
+        "--format=csv,noheader,nounits",
+    )
+    if proc.returncode != 0:
+        die((proc.stderr or proc.stdout or "nvidia-smi failed").strip())
+    rows = list(csv.reader(proc.stdout.splitlines()))
+    if not rows or len(rows[0]) < 5:
+        die(f"cannot parse nvidia-smi output for GPU {index}")
+    idx, name, limit, min_w, max_w = [part.strip() for part in rows[0][:5]]
+    try:
+        limit_value = round(float(limit), 1)
+        min_value = round(float(min_w), 1)
+        max_value = round(float(max_w), 1)
+    except ValueError:
+        die(f"cannot parse power limits for GPU {index}: {rows[0]}")
+    return {
+        "index": int(idx),
+        "name": name,
+        "power_limit_w": limit_value,
+        "power_min_w": min_value,
+        "power_max_w": max_value,
+    }
+
+
+def validate_index(index: int) -> None:
+    if index not in gpu_indices():
+        die(f"GPU index {index} does not exist", 2)
+
+
+def set_power(index: int, watts: int) -> dict:
+    validate_index(index)
+    before = query(index)
+    min_w = before["power_min_w"]
+    max_w = before["power_max_w"]
+    if min_w > 0 and max_w > 0 and not (min_w <= watts <= max_w):
+        die(f"power limit {watts}W is outside {min_w}-{max_w}W", 3)
+    proc = smi("-i", str(index), "-pl", str(watts))
+    if proc.returncode != 0:
+        die((proc.stderr or proc.stdout or "failed to set power limit").strip())
+    after = query(index)
+    after["ok"] = True
+    return after
+
+
+def main(argv: list[str]) -> None:
+    if len(argv) < 2:
+        die("usage: fastai-gpu-power list|get <index>|set <index> <watts>", 64)
+    command = argv[1]
+    if command == "list":
+        print(json.dumps([query(index) for index in gpu_indices()]))
+        return
+    if command == "get":
+        if len(argv) < 3:
+            die("usage: fastai-gpu-power get <index>", 64)
+        try:
+            index = int(argv[2])
+        except ValueError:
+            die("GPU index must be an integer", 64)
+        validate_index(index)
+        print(json.dumps(query(index)))
+        return
+    if command == "set":
+        if len(argv) < 4:
+            die("usage: fastai-gpu-power set <index> <watts>", 64)
+        try:
+            index = int(argv[2])
+            watts = int(argv[3])
+        except ValueError:
+            die("GPU index and watts must be integers", 64)
+        print(json.dumps(set_power(index, watts)))
+        return
+    die(f"unknown command: {command}", 64)
+
+
+if __name__ == "__main__":
+    main(sys.argv)

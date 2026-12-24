@@ -1,0 +1,69 @@
+ARG BASE_IMAGE=pytorch/pytorch:2.14.1-cuda12.6-cudnn9-devel
+FROM ${BASE_IMAGE}
+
+LABEL org.opencontainers.image.title="FastAI GPU rental base image"
+LABEL org.opencontainers.image.description="PyTorch + CUDA + OpenSSH + JupyterLab, ready for single-host GPU rental"
+LABEL org.opencontainers.image.source="https://github.com/"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    SHELL=/bin/bash \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    PYTHONUNBUFFERED=1 \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        openssh-server sudo \
+        ca-certificates curl wget git rsync unzip zip \
+        vim nano less tmux screen htop procps psmisc lsof \
+        build-essential cmake ninja-build pkg-config \
+        jq net-tools iputils-ping dnsutils \
+        libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 \
+        ffmpeg \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /var/run/sshd /workspace /run/secrets/fastai /var/log/fastai \
+    && chmod 0777 /workspace
+
+# JupyterLab + useful GPU/ML utilities. The PyTorch image already ships
+# CUDA, cuDNN, PyTorch, NumPy and friends; keep additions small.
+RUN python -m pip install --no-cache-dir --upgrade pip \
+    && python -m pip install --no-cache-dir \
+        jupyterlab \
+        ipywidgets \
+        nvitop \
+        tensorboard \
+        gpustat \
+    && python -m jupyter lab --version
+
+# Optional non-root account. The container still starts as root so the
+# entrypoint can apply the per-instance SSH password and mount permissions.
+RUN if ! id -u dev >/dev/null 2>&1; then \
+        useradd -m -s /bin/bash -G sudo dev; \
+    fi \
+    && echo 'dev ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/dev \
+    && chmod 440 /etc/sudoers.d/dev
+
+RUN printf '%s\n' \
+        'PermitRootLogin yes' \
+        'PasswordAuthentication yes' \
+        'PubkeyAuthentication yes' \
+        'UsePAM yes' \
+        'UseDNS no' \
+        'PrintMotd no' \
+        'X11Forwarding yes' \
+        'AllowTcpForwarding yes' \
+        'ClientAliveInterval 60' \
+        'ClientAliveCountMax 3' \
+        'Subsystem sftp internal-sftp' \
+        'PidFile /var/run/sshd.pid' \
+        >> /etc/ssh/sshd_config
+
+COPY entrypoint.sh /usr/local/bin/fastai-entrypoint
+RUN chmod 0755 /usr/local/bin/fastai-entrypoint
+
+EXPOSE 22 8888
+WORKDIR /workspace
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD pgrep -x sshd >/dev/null || exit 1
+
+ENTRYPOINT ["/usr/local/bin/fastai-entrypoint"]

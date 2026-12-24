@@ -1,0 +1,47 @@
+[Unit]
+Description=FastAI rental Docker daemon (isolated data-root and containerd namespace)
+Documentation=https://docs.docker.com
+# Wait for the default Docker daemon so both daemons don't race to create
+# the shared iptables DOCKER-FORWARD chain at boot.
+After=network-online.target docker.service containerd.service local-fs.target
+Wants=network-online.target docker.service
+Requires=containerd.service
+RequiresMountsFor=__MOUNT__
+
+[Service]
+Type=notify
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+RuntimeDirectory=fastai-docker
+RuntimeDirectoryMode=0755
+# Refuse to start (and write Docker data to the system disk) if the workspace
+# data disk is missing or project quotas are not enabled.
+ExecStartPre=/usr/bin/findmnt -n __MOUNT__
+ExecStartPre=/bin/sh -c "findmnt -no OPTIONS __MOUNT__ | grep -q prjquota"
+# Pre-create a dedicated bridge (Docker's --bridge and --bip are mutually
+# exclusive). The daemon then attaches containers to 172.30.0.0/16 without
+# touching the existing docker0 bridge.
+ExecStartPre=-/usr/sbin/ip link add br-fastai type bridge
+ExecStartPre=-/usr/sbin/ip addr replace 172.30.0.1/16 dev br-fastai
+ExecStartPre=-/usr/sbin/ip link set br-fastai up
+ExecStart=/usr/bin/dockerd \
+    --config-file /etc/docker/fastai-daemon.json \
+    --containerd=/run/containerd/containerd.sock \
+    --containerd-namespace fastai \
+    --containerd-plugins-namespace fastai-plugins
+ExecReload=/bin/kill -s HUP $MAINPID
+TimeoutSec=0
+RestartSec=2
+Restart=always
+StartLimitBurst=3
+StartLimitInterval=60s
+LimitNOFILE=infinity
+LimitNPROC=infinity
+LimitCORE=infinity
+LimitMEMLOCK=infinity
+TasksMax=infinity
+Delegate=yes
+KillMode=process
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=multi-user.target

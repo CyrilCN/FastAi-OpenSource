@@ -1,0 +1,22 @@
+[Unit]
+Description=FastAI GPU rental admin panel
+Documentation=https://github.com/
+After=network-online.target fastai-docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__PANEL_USER__
+Group=__PANEL_USER__
+SupplementaryGroups=fastai docker
+WorkingDirectory=__PROJECT_DIR__
+EnvironmentFile=__PROJECT_DIR__/.env
+Environment=PYTHONUNBUFFERED=1
+UMask=0077
+ExecStart=__PROJECT_DIR__/.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port __PANEL_PORT__ --proxy-headers --forwarded-allow-ips=127.0.0.1 --timeout-graceful-shutdown 3
+Restart=always
+RestartSec=3
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

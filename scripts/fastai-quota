@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Root-only XFS project quota helper for the FastAI panel.
+
+Installed as /usr/local/sbin/fastai-quota and called via a narrowly scoped
+sudoers rule. It only accepts project IDs in the workspace range and paths
+inside the workspace root, so the panel user cannot alter arbitrary quotas.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+def _load_config() -> dict[str, str]:
+    config = {}
+    path = Path(os.environ.get("FASTAI_QUOTA_CONFIG", "/etc/fastai/quota.conf"))
+    try:
+        for raw in path.read_text().splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            config[key.strip()] = value.strip()
+    except OSError:
+        pass
+    return config
+
+
+_CONF = _load_config()
+MOUNT = _CONF.get("MOUNT") or os.environ.get("FASTAI_QUOTA_MOUNT", "/mnt/fastai-data")
+_default_base = (
+    _CONF.get("WORKSPACE_BASE")
+    or os.environ.get("FASTAI_WORKSPACE_BASE")
+    or f"{MOUNT}/fastai/workspaces"
+)
+BASES = [Path(_default_base).resolve()]
+for _extra in (
+    _CONF.get("EXTRA_WORKSPACE_ROOTS")
+    or os.environ.get("FASTAI_EXTRA_WORKSPACE_ROOTS", "")
+).split(":"):
+    if _extra.strip():
+        _path = Path(_extra.strip()).resolve()
+        if _path not in BASES:
+            BASES.append(_path)
+ID_MIN = 50000
+ID_MAX = 59999
+# xfs_quota's block report on this XFS uses 1 KiB units (verified against
+# bhard=1g -> 1048576 and a 10 MiB file -> 10240).
+BLOCK = 1024
+
+
+def die(message: str, code: int = 64) -> None:
+    print(message, file=sys.stderr)
+    raise SystemExit(code)
+
+
+def xfs_quota(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["xfs_quota", *args],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def validate_id(raw: str) -> int:
+    if not raw.isdigit():
+        die("project id must be numeric", 65)
+    value = int(raw)
+    if not ID_MIN <= value <= ID_MAX:
+        die(f"project id outside allowed range {ID_MIN}-{ID_MAX}", 65)
+    return value
+
+
+def validate_path(raw: str) -> Path:
+    if not raw or "\n" in raw or "'" in raw or '"' in raw:
+        die("invalid path", 66)
+    path = Path(raw).resolve()
+    if not any(path.is_relative_to(base) for base in BASES):
+        die(f"path must be inside one of: {', '.join(map(str, BASES))}", 66)
+    return path
+
+
+def mount_for(path: Path) -> Path:
+    current = path.resolve()
+    while not os.path.ismount(current):
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    return current
+
+
+def check_mount(mount: Path | None = None) -> None:
+    mount = (mount or Path(MOUNT)).resolve()
+    if not os.path.ismount(mount):
+        die(f"{mount} is not a mount point", 68)
+    try:
+        options = Path("/proc/mounts").read_text()
+    except OSError:
+        options = ""
+    if not re.search(rf"\s{re.escape(str(mount))}\s+\S+\s+\S*prjquota", options):
+        die(f"{mount} is not mounted with prjquota", 69)
+
+
+def command_set(pid: int, path: Path, size_gb: str) -> None:
+    if not size_gb.isdigit() or int(size_gb) < 1:
+        die("size_gb must be a positive integer", 70)
+    path.mkdir(parents=True, exist_ok=True)
+    mount = mount_for(path)
+    check_mount(mount)
+    proc = xfs_quota("-x", "-c", f"project -s -p {path} {pid}", str(mount))
+    if proc.returncode != 0:
+        die((proc.stderr or proc.stdout or "project setup failed").strip(), 71)
+    # Ensure new files inherit the project ID. project -s normally does this,
+    # but chattr +P makes it explicit on existing directory trees.
+    subprocess.run(
+        ["xfs_io", "-c", f"chproj {pid}", "-c", "chattr +P", str(path)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    proc = xfs_quota(
+        "-x",
+        "-c",
+        f"limit -p bsoft={int(size_gb)}g bhard={int(size_gb)}g {pid}",
+        str(mount),
+    )
+    if proc.returncode != 0:
+        die((proc.stderr or proc.stdout or "limit setup failed").strip(), 72)
+
+
+def remove_path(path: Path) -> None:
+    if path in BASES:
+        die("refuse to remove a workspace root", 73)
+    try:
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+        elif path.exists():
+            shutil.rmtree(path)
+    except OSError as exc:
+        die(f"remove workspace failed: {exc}", 74)
+
+
+def command_clear(pid: int, path: Path) -> None:
+    mount = mount_for(path)
+    check_mount(mount)
+    xfs_quota("-x", "-c", f"limit -p bsoft=0 bhard=0 {pid}", str(mount))
+    if path.exists():
+        xfs_quota("-x", "-c", f"project -C -p {path} {pid}", str(mount))
+    # Containers normally write as root, so deletion must run as root too.
+    remove_path(path)
+    print("ok")
+
+
+def command_usage(pid: int, limit_gb: str, path: str | None = None) -> None:
+    mount = mount_for(Path(path).resolve()) if path else Path(MOUNT).resolve()
+    check_mount(mount)
+    fallback_limit = int(limit_gb) * 1024**3 if limit_gb.isdigit() else 0
+    proc = xfs_quota("-x", "-c", f"quota -p -b -N -n {pid}", str(mount))
+    text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", proc.stdout or "")
+    used_bytes = 0
+    limit_bytes = fallback_limit
+    # On this XFS/xfs_quota version the filtered output contains no project
+    # id, just the filesystem row:
+    #   /dev/nvme0n1p1  10240  1048576  1048576  00 [--------] /mnt/fastai-data
+    # Pick the row containing the block device and read used/soft/hard.
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    row = next((line for line in lines if "/dev/" in line), lines[-1] if lines else "")
+    numbers = re.findall(r"(?<!\S)(\d+)(?!\S)", row)
+    if len(numbers) >= 3:
+        used_blocks = int(numbers[0])
+        hard_blocks = int(numbers[2])
+        used_bytes = used_blocks * BLOCK
+        if hard_blocks > 0:
+            limit_bytes = hard_blocks * BLOCK
+    elif len(numbers) >= 1:
+        used_bytes = int(numbers[0]) * BLOCK
+    print(json.dumps({"used_bytes": used_bytes, "limit_bytes": limit_bytes}))
+
+
+def main(argv: list[str]) -> None:
+    if len(argv) < 2:
+        die("usage: fastai-quota ping|set|clear|usage ...", 64)
+    cmd = argv[1]
+    if cmd == "ping":
+        check_mount()
+        proc = xfs_quota("-x", "-c", "print", MOUNT)
+        if proc.returncode != 0:
+            die((proc.stderr or proc.stdout or "xfs_quota failed").strip(), 69)
+        print("ok")
+        return
+    if cmd == "remove":
+        # Root-only workspace removal for orphan directories with no known
+        # project ID.
+        if len(argv) < 3:
+            die("usage: fastai-quota remove <path>", 64)
+        path = validate_path(argv[2])
+        remove_path(path)
+        print("ok")
+        return
+    if len(argv) < 3:
+        die("missing project id", 64)
+    pid = validate_id(argv[2])
+    if cmd == "set":
+        if len(argv) < 5:
+            die("usage: fastai-quota set <id> <path> <size_gb>", 64)
+        path = validate_path(argv[3])
+        command_set(pid, path, argv[4])
+        print("ok")
+        return
+    if cmd == "clear":
+        if len(argv) < 4:
+            die("usage: fastai-quota clear <id> <path>", 64)
+        path = validate_path(argv[3])
+        command_clear(pid, path)
+        return
+    if cmd == "usage":
+        if len(argv) < 5:
+            die("usage: fastai-quota usage <id> <path> <limit_gb>", 64)
+        path = validate_path(argv[3])
+        command_usage(pid, argv[4], str(path))
+        return
+    die(f"unknown command: {cmd}", 64)
+
+
+if __name__ == "__main__":
+    main(sys.argv)
