@@ -2645,6 +2645,18 @@ def node_instance_logs(
     return api_instance_logs(instance_id, tail)
 
 
+@app.get("/api/node/workspaces", dependencies=[Depends(verify_node_token)])
+def node_workspaces():
+    return api_workspaces()
+
+
+@app.delete("/api/node/workspaces", dependencies=[Depends(verify_node_token)])
+def node_delete_workspace(
+    request: Request, path: str = Query(..., min_length=1)
+):
+    return api_delete_workspace(request, path)
+
+
 @app.get("/api/node/rentals", dependencies=[Depends(verify_node_token)])
 def node_rentals():
     return rental_report()

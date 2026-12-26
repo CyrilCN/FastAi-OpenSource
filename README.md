@@ -264,6 +264,8 @@ POST   /api/node/instances/{instance_id}/restart           重启实例
 DELETE /api/node/instances/{instance_id}?keep_data=false   删除实例（可保留工作区）
 POST   /api/node/instances/{instance_id}/reset-secret      重置 SSH / Jupyter 凭据
 GET    /api/node/instances/{instance_id}/logs?tail=200     容器日志
+GET    /api/node/workspaces                                工作区列表与容量状态
+DELETE /api/node/workspaces?path=...                       删除已保留 / 孤立工作区（使用中或缺失目录会被拒绝）
 GET    /api/node/rentals                                   出租历史与估算收益
 GET    /api/node/usage?range=24h|3d|7d                     按日期/小时 GPU 用量与利用率统计
 ```
