@@ -64,6 +64,7 @@ from .models import (
 from .monitor import Monitor
 from .quota import QuotaManager
 from .stress import StressManager
+from .usage import build_usage_report
 from .tasks import TaskManager
 from .utils import (
     days_left,
@@ -2358,6 +2359,25 @@ def api_change_password(request: Request, payload: PasswordChange):
 
 
 # ----------------------------------------------------------------------
+# GPU / instance hourly usage report
+# ----------------------------------------------------------------------
+def usage_report_for(range_key: str) -> dict:
+    overview = MONITOR.overview()
+    gpu_indices: list[int] = []
+    for gpu in overview.get("gpus") or []:
+        try:
+            gpu_indices.append(int(gpu.get("index")))
+        except (TypeError, ValueError):
+            continue
+    return build_usage_report(DB, range_key, gpu_indices=gpu_indices)
+
+
+@app.get("/api/usage", dependencies=[Depends(api_auth)])
+def api_usage(range_key: str = Query("24h", alias="range")):
+    return usage_report_for(range_key)
+
+
+# ----------------------------------------------------------------------
 # Rental history / revenue report
 # ----------------------------------------------------------------------
 def _parse_iso_utc(value: str | None) -> datetime | None:
@@ -2603,6 +2623,11 @@ def node_instance_logs(
 @app.get("/api/node/rentals", dependencies=[Depends(verify_node_token)])
 def node_rentals():
     return rental_report()
+
+
+@app.get("/api/node/usage", dependencies=[Depends(verify_node_token)])
+def node_usage(range_key: str = Query("24h", alias="range")):
+    return usage_report_for(range_key)
 
 
 # ----------------------------------------------------------------------

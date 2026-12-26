@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import time
@@ -46,6 +47,10 @@ class Monitor:
         self._host_prev_net: tuple[float, int, int] | None = None
         self._host_prev_time = time.time()
         self._status_cache: dict[str, str] = {}
+        self._usage_last_ts: float | None = None
+        self._usage_inst_dirty: dict[tuple[int, str], dict] = {}
+        self._usage_gpu_dirty: dict[tuple[int, str, int], dict] = {}
+        self._usage_gpu_all_dirty: dict[tuple[int, int], dict] = {}
         psutil.cpu_percent(interval=None)
 
     # ------------------------------------------------------------------
@@ -53,6 +58,10 @@ class Monitor:
     # ------------------------------------------------------------------
     async def start(self) -> None:
         self._stop_event.clear()
+        try:
+            self.db.backfill_gpu_usage_from_metrics()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("usage backfill failed: %s", exc)
         if self._loop_task is None or self._loop_task.done():
             self._loop_task = asyncio.create_task(self._loop(), name="fastai-monitor")
         if self._disk_task is None or self._disk_task.done():
@@ -65,6 +74,10 @@ class Monitor:
 
     async def stop(self) -> None:
         self._stop_event.set()
+        try:
+            self.flush_usage()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("flush usage on stop failed: %s", exc)
         for task in (self._loop_task, self._disk_task):
             if task is not None:
                 task.cancel()
@@ -144,9 +157,149 @@ class Monitor:
                 docker_ok=docker_ok,
             )
             self._latest = overview
+            self._accumulate_usage(overview)
             self._maybe_persist(overview)
             self._maybe_auto_stop(instances)
             return overview
+
+    # ------------------------------------------------------------------
+    # GPU / instance usage hourly accumulation
+    # ------------------------------------------------------------------
+    def _accumulate_usage(self, overview: dict) -> None:
+        now = float(overview.get("timestamp") or time.time())
+        if self._usage_last_ts is None:
+            self._usage_last_ts = now
+            return
+        dt = now - self._usage_last_ts
+        self._usage_last_ts = now
+        if dt <= 0:
+            return
+        # Monitor samples every ~3s. Cap delayed samples so a paused service
+        # or host suspend is not mis-counted as instance runtime.
+        dt = min(dt, 15.0)
+        bucket_ts = int(now // 3600 * 3600)
+        util_by_index: dict[int, float] = {}
+        for gpu in overview.get("gpus") or []:
+            try:
+                index = int(gpu.get("index"))
+                util = max(0.0, min(100.0, float(gpu.get("util") or 0)))
+            except (TypeError, ValueError):
+                continue
+            util_by_index[index] = util
+            key = (bucket_ts, index)
+            rec = self._usage_gpu_all_dirty.setdefault(
+                key,
+                {
+                    "sample_seconds": 0.0,
+                    "util_integral": 0.0,
+                    "busy_seconds": 0.0,
+                    "max_util": 0.0,
+                },
+            )
+            rec["sample_seconds"] += dt
+            rec["util_integral"] += util * dt
+            rec["busy_seconds"] += (util / 100.0) * dt
+            rec["max_util"] = max(rec["max_util"], util)
+        for instance in overview.get("instances") or []:
+            if instance.get("status") != "running":
+                continue
+            instance_id = str(instance.get("id") or "")
+            if not instance_id:
+                continue
+            try:
+                gpu_ids = sorted(
+                    {int(value) for value in (instance.get("gpu_ids") or [])}
+                )
+            except (TypeError, ValueError):
+                gpu_ids = []
+            name = str(instance.get("name") or "")
+            customer = str(instance.get("customer_name") or "")
+            key = (bucket_ts, instance_id)
+            rec = self._usage_inst_dirty.setdefault(
+                key,
+                {
+                    "instance_name": name,
+                    "customer_name": customer,
+                    "gpu_ids": gpu_ids,
+                    "running_seconds": 0.0,
+                    "gpu_seconds": 0.0,
+                },
+            )
+            rec["instance_name"] = name or rec["instance_name"]
+            rec["customer_name"] = customer or rec["customer_name"]
+            rec["gpu_ids"] = gpu_ids
+            rec["running_seconds"] += dt
+            rec["gpu_seconds"] += dt * len(gpu_ids)
+            for gpu_index in gpu_ids:
+                util = util_by_index.get(gpu_index, 0.0)
+                gkey = (bucket_ts, instance_id, gpu_index)
+                grec = self._usage_gpu_dirty.setdefault(
+                    gkey,
+                    {
+                        "instance_name": name,
+                        "customer_name": customer,
+                        "running_seconds": 0.0,
+                        "util_integral": 0.0,
+                        "busy_seconds": 0.0,
+                    },
+                )
+                grec["instance_name"] = name or grec["instance_name"]
+                grec["customer_name"] = customer or grec["customer_name"]
+                grec["running_seconds"] += dt
+                grec["util_integral"] += util * dt
+                grec["busy_seconds"] += (util / 100.0) * dt
+
+    def flush_usage(self) -> None:
+        if not (
+            self._usage_inst_dirty
+            or self._usage_gpu_dirty
+            or self._usage_gpu_all_dirty
+        ):
+            return
+        now = utcnow()
+        inst_rows = [
+            (
+                bucket_ts,
+                instance_id,
+                rec["instance_name"],
+                rec["customer_name"],
+                json.dumps(rec["gpu_ids"], separators=(",", ":")),
+                rec["running_seconds"],
+                rec["gpu_seconds"],
+                now,
+            )
+            for (bucket_ts, instance_id), rec in self._usage_inst_dirty.items()
+        ]
+        gpu_rows = [
+            (
+                bucket_ts,
+                instance_id,
+                gpu_index,
+                rec["instance_name"],
+                rec["customer_name"],
+                rec["running_seconds"],
+                rec["util_integral"],
+                rec["busy_seconds"],
+                now,
+            )
+            for (bucket_ts, instance_id, gpu_index), rec in self._usage_gpu_dirty.items()
+        ]
+        gpu_all_rows = [
+            (
+                bucket_ts,
+                gpu_index,
+                rec["sample_seconds"],
+                rec["util_integral"],
+                rec["busy_seconds"],
+                rec["max_util"],
+                now,
+            )
+            for (bucket_ts, gpu_index), rec in self._usage_gpu_all_dirty.items()
+        ]
+        self.db.add_usage_accumulators(inst_rows, gpu_rows, gpu_all_rows)
+        self._usage_inst_dirty = {}
+        self._usage_gpu_dirty = {}
+        self._usage_gpu_all_dirty = {}
 
     def _sync_statuses(self, instances: list[dict]) -> dict[str, dict]:
         result: dict[str, dict] = {}
@@ -562,6 +715,10 @@ class Monitor:
             self.db.add_metrics(rows)
         except Exception as exc:  # noqa: BLE001
             log.debug("persist metrics failed: %s", exc)
+        try:
+            self.flush_usage()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("persist usage failed: %s", exc)
         if now - self._last_prune > 3600:
             self._last_prune = now
             try:

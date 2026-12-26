@@ -29,6 +29,8 @@
     stress: null,
     stressHistory: null,
     rentals: null,
+    usage: null,
+    usageRange: '24h',
     nodeConnection: null,
     readOnly: false,
     stressRange: 30,
@@ -63,6 +65,7 @@
     workspaces: ['工作区', '所有用户工作区状态、容量与删除管理'],
     gpu: ['GPU 拓扑', 'NVLink 互联、显存与进程分配'],
     stress: ['压力测试', '手动开关 GPU 满载压测，查看负载与温度曲线'],
+    usage: ['GPU 用量', '按日期统计实例 GPU 用时、运行占比与 GPU 平均利用率'],
     rentals: ['出租记录', '出租历史与按天折算的估算收益'],
     images: ['镜像', '拉取镜像，构建带 SSH / Jupyter 的租户基础镜像'],
     system: ['系统', '主机、磁盘、Docker 与服务运行状态'],
@@ -1909,6 +1912,250 @@
     updateSidebarStatus();
   }
 
+  const USAGE_RANGES = [['24h', '最近24小时'], ['3d', '最近3天'], ['7d', '最近7天']];
+
+  function fmtUsageHours(seconds) {
+    const value = Number(seconds || 0) / 3600;
+    if (!Number.isFinite(value)) return '0.00 h';
+    return `${value.toFixed(2)} h`;
+  }
+
+  function usageRangeButtons(active) {
+    return USAGE_RANGES.map(([key, label]) =>
+      `<button type="button" class="btn btn-sm ${key === active ? 'btn-primary' : ''}" data-action="usage-range" data-range="${key}">${label}</button>`
+    ).join('');
+  }
+
+  function usageRecordGpuText(record) {
+    const parts = (record.gpus || []).map((gpu) =>
+      `GPU${gpu.gpu_index}: ${fmtNum(gpu.avg_util_pct, 1)}% · ${fmtNum(gpu.gpu_hours, 2)}h`
+    );
+    return parts.length ? parts.join('；') : 'CPU-only';
+  }
+
+  async function renderUsage(force = false) {
+    const root = $('#view-root');
+    if (!root) return;
+    state.renderedView = 'usage';
+    if (!state.usage || force) {
+      root.innerHTML = '<div class="loading-state"><span class="spinner"></span><span>正在统计 GPU 用量…</span></div>';
+      try {
+        state.usage = await api(`/api/usage?range=${encodeURIComponent(state.usageRange)}`);
+      } catch (error) {
+        root.innerHTML = `<div class="alert alert-danger"><span class="alert-dot"></span><div class="alert-body"><strong>无法读取 GPU 用量统计</strong><div class="alert-detail">${escapeHtml(error.message)}</div></div></div>`;
+        return;
+      }
+      if (state.view !== 'usage') return;
+    }
+    const data = state.usage || {};
+    const summary = data.summary || {};
+    const records = data.records || [];
+    const series = data.series || [];
+    const gpuList = data.gpus || [];
+    destroyCharts();
+    root.innerHTML = `
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <h2>GPU 用量统计</h2>
+            <p>按日期记录每个实例的 GPU 用时与 GPU 平均利用率；${data.series_granularity === 'hour' ? '最近 24 小时按小时展示' : '最近 3/7 天按日期展示'} · 时区 Asia/Shanghai</p>
+          </div>
+          <div class="card-actions">
+            <div class="flex gap-6" style="flex-wrap:wrap">${usageRangeButtons(state.usageRange)}</div>
+            <button class="btn btn-sm" data-action="refresh-usage" type="button">${icon('refresh')}刷新</button>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="kpi-grid">
+            <div class="kpi">
+              <div class="kpi-top"><span class="kpi-label">GPU 总用时</span><span class="kpi-icon" style="color:var(--violet);background:var(--violet-soft)">${icon('gpu')}</span></div>
+              <div class="kpi-value">${fmtNum(summary.gpu_hours, 2)}<small> GPU·h</small></div>
+              <div class="kpi-sub"><span>实际占用 ${fmtNum(summary.busy_gpu_hours, 2)} GPU·h</span><span>${summary.gpu_count || 0} 张 GPU</span></div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-top"><span class="kpi-label">实例运行时长</span><span class="kpi-icon" style="color:var(--accent);background:var(--accent-soft)">${icon('clock')}</span></div>
+              <div class="kpi-value">${fmtNum(summary.running_hours, 2)}<small> h</small></div>
+              <div class="kpi-sub"><span>活跃实例 ${summary.active_instances || 0} 个</span><span>记录 ${summary.records_count || 0} 条</span></div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-top"><span class="kpi-label">GPU 平均利用率（运行实例）</span><span class="kpi-icon" style="color:var(--success);background:var(--success-soft)">${icon('activity')}</span></div>
+              <div class="kpi-value">${fmtPct(summary.avg_gpu_util_pct || 0)}</div>
+              <div class="kpi-sub"><span>按实例运行时的 GPU 利用率加权</span></div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-top"><span class="kpi-label">全节点 GPU 平均利用率</span><span class="kpi-icon" style="color:var(--warning);background:var(--warning-soft)">${icon('chart')}</span></div>
+              <div class="kpi-value">${fmtPct(summary.overall_gpu_util_pct || 0)}</div>
+              <div class="kpi-sub"><span>容量占用 ${fmtPct(summary.occupied_capacity_pct || 0)}</span><span>区间 ${fmtNum(data.range_hours, 0)}h</span></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <div class="chart-grid section-gap">
+        <section class="card chart-card">
+          <div class="card-header"><div><h2>GPU 用时与实际占用</h2><p>GPU 分配用时 vs 按利用率折算的实际占用 GPU 时</p></div><span class="pill pill-muted">${data.series_granularity === 'hour' ? '按小时' : '按日期'}</span></div>
+          <div class="card-body">
+            <div class="chart-box"><canvas id="usage-bars"></canvas></div>
+            <div class="chart-legend"><span><i style="background:#22d3ee"></i>GPU 用时 (GPU·h)</span><span><i style="background:#a78bfa"></i>实际占用 (GPU·h)</span></div>
+          </div>
+        </section>
+        <section class="card chart-card">
+          <div class="card-header"><div><h2>GPU 利用率趋势</h2><p>运行实例平均利用率与全节点 GPU 平均利用率</p></div><span class="pill pill-muted">${data.range_hours || 24}h</span></div>
+          <div class="card-body">
+            <div class="chart-box"><canvas id="usage-util"></canvas></div>
+            <div class="chart-legend"><span><i style="background:#22d3ee"></i>运行实例平均</span><span><i style="background:#a78bfa"></i>全节点平均</span></div>
+          </div>
+        </section>
+      </div>
+
+      <div class="chart-grid section-gap">
+        <section class="card chart-card">
+          <div class="card-header"><div><h2>每个 GPU 平均利用率</h2><p>区间内各物理 GPU 平均利用率与运行实例期间平均利用率</p></div><span class="pill pill-muted">${gpuList.length} 张</span></div>
+          <div class="card-body">
+            <div class="chart-box"><canvas id="usage-gpu"></canvas></div>
+            <div class="chart-legend"><span><i style="background:#22d3ee"></i>全时段平均</span><span><i style="background:#34d399"></i>运行实例期间平均</span></div>
+          </div>
+        </section>
+        <section class="card chart-card">
+          <div class="card-header"><div><h2>各实例 GPU 用时</h2><p>按日期 / 小时拆分每个实例的 GPU·h</p></div><span class="pill pill-muted">堆叠图</span></div>
+          <div class="card-body">
+            <div class="chart-box"><canvas id="usage-instances"></canvas></div>
+            ${series.some((item) => Object.keys(item.instances || {}).length) ? '' : '<div class="chart-empty">区间内暂无运行中的实例 GPU 用时数据</div>'}
+          </div>
+        </section>
+      </div>
+
+      <section class="card section-gap">
+        <div class="card-header">
+          <div><h2>按日期 / 实例明细</h2><p>运行占比 = 实例运行秒数 / 当天 86400 秒；实际占用占比 = 实际占用 GPU 时 / 当天 GPU 容量</p></div>
+          <span class="pill pill-muted">${records.length} 条</span>
+        </div>
+        <div class="card-body">
+          <div class="table-wrap">
+            <table class="data">
+              <thead><tr><th>日期</th><th>实例 / 客户</th><th>GPU 明细（利用率 / 用时）</th><th>运行时长</th><th>当天运行占比</th><th>GPU 用时</th><th>GPU 平均利用率</th><th>实际占用 GPU 时</th><th>实际占用 / 当天容量</th></tr></thead>
+              <tbody>
+                ${records.length ? records.map((record) => `
+                  <tr>
+                    <td>${escapeHtml(record.date)}</td>
+                    <td><div class="cell-main"><button class="linklike" data-action="view-instance" data-id="${escapeAttr(record.instance_id)}">${escapeHtml(record.instance_name || record.instance_id)}</button><span>${escapeHtml(record.customer_name || '')}</span></div></td>
+                    <td><div class="small">${escapeHtml(usageRecordGpuText(record))}</div></td>
+                    <td>${fmtUsageHours(record.running_seconds)}</td>
+                    <td>${fmtPct(record.runtime_share_pct || 0, 1)}</td>
+                    <td>${fmtNum(record.gpu_hours, 2)} GPU·h</td>
+                    <td>${fmtPct(record.avg_gpu_util_pct || 0, 1)}</td>
+                    <td>${fmtNum(record.busy_gpu_hours, 2)} GPU·h</td>
+                    <td>${fmtPct(record.occupied_share_pct || 0, 1)}</td>
+                  </tr>
+                `).join('') : '<tr><td colspan="9"><div class="table-empty"><div class="empty-icon">' + icon('gpu') + '</div><h3>区间内暂无实例运行用量</h3><p>实例运行时，节点会按小时累计 GPU 用时、运行占比和利用率。</p></div></td></tr>'}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    `;
+    state.renderedView = 'usage';
+    initUsageCharts(data);
+    updateSidebarStatus();
+  }
+
+  function initUsageCharts(data) {
+    if (!window.Chart) return;
+    const series = data.series || [];
+    const gpuList = data.gpus || [];
+    const labels = series.map((item) => data.series_granularity === 'hour' ? `${String(item.date || '').slice(5)} ${item.label}` : item.label);
+    const baseOptions = {
+      responsive: true,
+      maintainAspectRatio: false,
+      animation: false,
+      plugins: {
+        legend: { display: true, position: 'bottom', labels: { boxWidth: 10, boxHeight: 10, font: { size: 10 } } },
+        tooltip: { backgroundColor: '#101724', borderColor: '#26344a', borderWidth: 1, titleColor: '#e8eefb', bodyColor: '#c1ccdf', padding: 10 },
+      },
+      scales: {
+        x: { grid: { color: 'rgba(148,163,184,.07)' }, ticks: { maxTicksLimit: 12, font: { size: 10 } } },
+        y: { beginAtZero: true, grid: { color: 'rgba(148,163,184,.08)' }, ticks: { font: { size: 10 } } },
+      },
+    };
+    const colors = ['#22d3ee', '#a78bfa', '#34d399', '#fbbf24', '#60a5fa', '#fb7185', '#e879f9', '#f97316', '#2dd4bf', '#facc15', '#818cf8', '#f472b6'];
+    const barsCanvas = $('#usage-bars');
+    if (barsCanvas) {
+      state.charts.usageBars = new Chart(barsCanvas, {
+        type: 'bar',
+        data: {
+          labels,
+          datasets: [
+            { label: 'GPU 用时 (GPU·h)', data: series.map((s) => Number(s.gpu_hours || 0)), backgroundColor: 'rgba(34,211,238,.58)', borderRadius: 4 },
+            { label: '实际占用 (GPU·h)', data: series.map((s) => Number(s.busy_gpu_hours || 0)), backgroundColor: 'rgba(167,139,250,.65)', borderRadius: 4 },
+          ],
+        },
+        options: { ...baseOptions, scales: { x: baseOptions.scales.x, y: { ...baseOptions.scales.y, ticks: { callback: (v) => `${v}h`, font: { size: 10 } } } } },
+      });
+    }
+    const utilCanvas = $('#usage-util');
+    if (utilCanvas) {
+      state.charts.usageUtil = new Chart(utilCanvas, {
+        type: 'line',
+        data: {
+          labels,
+          datasets: [
+            { label: '运行实例平均利用率 %', data: series.map((s) => Number(s.avg_gpu_util_pct || 0)), borderColor: '#22d3ee', backgroundColor: 'transparent', borderWidth: 2, pointRadius: 2, tension: 0.3, spanGaps: true },
+            { label: '全节点平均利用率 %', data: series.map((s) => Number(s.overall_gpu_util_pct || 0)), borderColor: '#a78bfa', backgroundColor: 'transparent', borderWidth: 2, pointRadius: 2, tension: 0.3, spanGaps: true },
+          ],
+        },
+        options: { ...baseOptions, scales: { x: baseOptions.scales.x, y: { ...baseOptions.scales.y, min: 0, max: 100, ticks: { callback: (v) => `${v}%`, font: { size: 10 } } } } },
+      });
+    }
+    const gpuCanvas = $('#usage-gpu');
+    if (gpuCanvas) {
+      state.charts.usageGpu = new Chart(gpuCanvas, {
+        type: 'bar',
+        data: {
+          labels: gpuList.map((gpu) => gpu.label || `GPU${gpu.gpu_index}`),
+          datasets: [
+            { label: '全时段平均 %', data: gpuList.map((gpu) => Number(gpu.avg_util_pct || 0)), backgroundColor: 'rgba(34,211,238,.6)', borderRadius: 4 },
+            { label: '运行实例期间平均 %', data: gpuList.map((gpu) => Number(gpu.assigned_avg_util_pct || 0)), backgroundColor: 'rgba(52,211,153,.6)', borderRadius: 4 },
+          ],
+        },
+        options: { ...baseOptions, scales: { x: baseOptions.scales.x, y: { ...baseOptions.scales.y, min: 0, max: 100, ticks: { callback: (v) => `${v}%`, font: { size: 10 } } } } },
+      });
+    }
+    const instancesCanvas = $('#usage-instances');
+    if (instancesCanvas) {
+      const instanceMap = new Map();
+      series.forEach((item) => {
+        Object.entries(item.instances || {}).forEach(([id, info]) => {
+          const entry = instanceMap.get(id) || { label: info.name || id, total: 0 };
+          entry.label = info.name || id;
+          entry.total += Number(info.gpu_hours || 0);
+          instanceMap.set(id, entry);
+        });
+      });
+      const sorted = Array.from(instanceMap.entries()).sort((a, b) => b[1].total - a[1].total).slice(0, 12);
+      state.charts.usageInstances = new Chart(instancesCanvas, {
+        type: 'bar',
+        data: {
+          labels,
+          datasets: sorted.map(([id, info], index) => ({
+            label: info.label,
+            data: series.map((item) => Number(((item.instances || {})[id] || {}).gpu_hours || 0)),
+            backgroundColor: colors[index % colors.length],
+            stack: 'instances',
+            borderRadius: 3,
+          })),
+        },
+        options: {
+          ...baseOptions,
+          plugins: { ...baseOptions.plugins, legend: { display: sorted.length > 0, position: 'bottom', labels: { boxWidth: 10, boxHeight: 10, font: { size: 10 } } } },
+          scales: {
+            x: { ...baseOptions.scales.x, stacked: true },
+            y: { ...baseOptions.scales.y, stacked: true, ticks: { callback: (v) => `${v}h`, font: { size: 10 } } },
+          },
+        },
+      });
+    }
+  }
+
   async function renderRentals(force = false) {
     const root = $('#view-root');
     if (!root) return;
@@ -3590,6 +3837,7 @@
       await refreshOverview();
       if (state.view === 'workspaces') await loadWorkspaces(true);
       if (state.view === 'stress') await loadStressPage(true);
+      if (state.view === 'usage') await renderUsage(true);
       if (state.view === 'rentals') await renderRentals(true);
       if (state.view === 'images') await renderImages(true);
       if (state.view === 'system') await renderSystem(true);
@@ -3640,6 +3888,7 @@
       case 'workspaces': renderWorkspaces(); break;
       case 'gpu': renderGpu(); break;
       case 'stress': renderStress(); break;
+      case 'usage': renderUsage(); break;
       case 'rentals': renderRentals(); break;
       case 'images': renderImages(); break;
       case 'system': renderSystem(); break;
@@ -3744,6 +3993,16 @@
     }
     if (action === 'create') { openCreateModal(); return; }
     if (action === 'refresh') { refreshAll(); return; }
+    if (action === 'usage-range') {
+      const nextRange = actionButton.dataset.range || '24h';
+      if (nextRange !== state.usageRange) {
+        state.usageRange = nextRange;
+        state.usage = null;
+        renderUsage(true);
+      }
+      return;
+    }
+    if (action === 'refresh-usage') { state.usage = null; renderUsage(true); return; }
     if (action === 'refresh-rentals') { renderRentals(true); return; }
     if (action === 'refresh-stress') { loadStressPage(true); return; }
     if (action === 'refresh-workspaces') { loadWorkspaces(true); return; }

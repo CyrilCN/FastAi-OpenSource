@@ -71,6 +71,48 @@ CREATE TABLE IF NOT EXISTS settings (
     value TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS usage_instance_hourly (
+    bucket_ts        INTEGER NOT NULL,
+    instance_id      TEXT NOT NULL,
+    instance_name    TEXT NOT NULL DEFAULT '',
+    customer_name    TEXT NOT NULL DEFAULT '',
+    gpu_ids          TEXT NOT NULL DEFAULT '[]',
+    running_seconds  REAL NOT NULL DEFAULT 0,
+    gpu_seconds      REAL NOT NULL DEFAULT 0,
+    updated_at       TEXT NOT NULL,
+    PRIMARY KEY (bucket_ts, instance_id)
+);
+CREATE INDEX IF NOT EXISTS idx_usage_instance_hourly_bucket
+    ON usage_instance_hourly(bucket_ts);
+
+CREATE TABLE IF NOT EXISTS usage_gpu_hourly (
+    bucket_ts        INTEGER NOT NULL,
+    instance_id      TEXT NOT NULL,
+    gpu_index        INTEGER NOT NULL,
+    instance_name    TEXT NOT NULL DEFAULT '',
+    customer_name    TEXT NOT NULL DEFAULT '',
+    running_seconds  REAL NOT NULL DEFAULT 0,
+    util_integral    REAL NOT NULL DEFAULT 0,
+    busy_seconds     REAL NOT NULL DEFAULT 0,
+    updated_at       TEXT NOT NULL,
+    PRIMARY KEY (bucket_ts, instance_id, gpu_index)
+);
+CREATE INDEX IF NOT EXISTS idx_usage_gpu_hourly_bucket
+    ON usage_gpu_hourly(bucket_ts);
+
+CREATE TABLE IF NOT EXISTS usage_gpu_overall_hourly (
+    bucket_ts        INTEGER NOT NULL,
+    gpu_index        INTEGER NOT NULL,
+    sample_seconds   REAL NOT NULL DEFAULT 0,
+    util_integral    REAL NOT NULL DEFAULT 0,
+    busy_seconds     REAL NOT NULL DEFAULT 0,
+    max_util         REAL NOT NULL DEFAULT 0,
+    updated_at       TEXT NOT NULL,
+    PRIMARY KEY (bucket_ts, gpu_index)
+);
+CREATE INDEX IF NOT EXISTS idx_usage_gpu_overall_bucket
+    ON usage_gpu_overall_hourly(bucket_ts);
+
 CREATE TABLE IF NOT EXISTS idle_gpus (
     gpu_index    INTEGER PRIMARY KEY,
     enabled      INTEGER NOT NULL DEFAULT 0,
@@ -346,6 +388,152 @@ class Database:
             (scope, since_ts),
         )
         return [row["key"] for row in rows]
+
+    # ------------------------------------------------------------------
+    # GPU / instance usage hourly rollups
+    # ------------------------------------------------------------------
+    def add_usage_accumulators(
+        self,
+        instance_rows: Iterable[tuple],
+        gpu_rows: Iterable[tuple],
+        gpu_all_rows: Iterable[tuple],
+    ) -> None:
+        inst = list(instance_rows)
+        gpus = list(gpu_rows)
+        overall = list(gpu_all_rows)
+        if not inst and not gpus and not overall:
+            return
+        with self._write_lock, self.connect() as conn:
+            if inst:
+                conn.executemany(
+                    """
+                    INSERT INTO usage_instance_hourly(
+                        bucket_ts, instance_id, instance_name, customer_name,
+                        gpu_ids, running_seconds, gpu_seconds, updated_at
+                    ) VALUES(?,?,?,?,?,?,?,?)
+                    ON CONFLICT(bucket_ts, instance_id) DO UPDATE SET
+                        instance_name=excluded.instance_name,
+                        customer_name=excluded.customer_name,
+                        gpu_ids=excluded.gpu_ids,
+                        running_seconds=running_seconds + excluded.running_seconds,
+                        gpu_seconds=gpu_seconds + excluded.gpu_seconds,
+                        updated_at=excluded.updated_at
+                    """,
+                    inst,
+                )
+            if gpus:
+                conn.executemany(
+                    """
+                    INSERT INTO usage_gpu_hourly(
+                        bucket_ts, instance_id, gpu_index, instance_name,
+                        customer_name, running_seconds, util_integral,
+                        busy_seconds, updated_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(bucket_ts, instance_id, gpu_index) DO UPDATE SET
+                        instance_name=excluded.instance_name,
+                        customer_name=excluded.customer_name,
+                        running_seconds=running_seconds + excluded.running_seconds,
+                        util_integral=util_integral + excluded.util_integral,
+                        busy_seconds=busy_seconds + excluded.busy_seconds,
+                        updated_at=excluded.updated_at
+                    """,
+                    gpus,
+                )
+            if overall:
+                conn.executemany(
+                    """
+                    INSERT INTO usage_gpu_overall_hourly(
+                        bucket_ts, gpu_index, sample_seconds, util_integral,
+                        busy_seconds, max_util, updated_at
+                    ) VALUES(?,?,?,?,?,?,?)
+                    ON CONFLICT(bucket_ts, gpu_index) DO UPDATE SET
+                        sample_seconds=sample_seconds + excluded.sample_seconds,
+                        util_integral=util_integral + excluded.util_integral,
+                        busy_seconds=busy_seconds + excluded.busy_seconds,
+                        max_util=MAX(max_util, excluded.max_util),
+                        updated_at=excluded.updated_at
+                    """,
+                    overall,
+                )
+            conn.commit()
+
+    def usage_hourly_rows(self, since_ts: int, until_ts: int) -> dict:
+        return {
+            "instances": self.all(
+                "SELECT * FROM usage_instance_hourly "
+                "WHERE bucket_ts>=? AND bucket_ts<=? ORDER BY bucket_ts, instance_id",
+                (int(since_ts), int(until_ts)),
+            ),
+            "gpus": self.all(
+                "SELECT * FROM usage_gpu_hourly "
+                "WHERE bucket_ts>=? AND bucket_ts<=? ORDER BY bucket_ts, instance_id, gpu_index",
+                (int(since_ts), int(until_ts)),
+            ),
+            "gpu_overall": self.all(
+                "SELECT * FROM usage_gpu_overall_hourly "
+                "WHERE bucket_ts>=? AND bucket_ts<=? ORDER BY bucket_ts, gpu_index",
+                (int(since_ts), int(until_ts)),
+            ),
+        }
+
+    def backfill_gpu_usage_from_metrics(self) -> int:
+        """One-time backfill of node-wide GPU utilization from the 30s metrics
+        table. Per-instance GPU usage starts recording from this release."""
+        if self.one("SELECT 1 AS found FROM usage_gpu_overall_hourly LIMIT 1"):
+            return 0
+        rows = self.all(
+            "SELECT ts, key, data FROM metrics WHERE scope='gpu' ORDER BY key, ts"
+        )
+        if not rows:
+            return 0
+        prev_ts: dict[int, int] = {}
+        accum: dict[tuple[int, int], list[float]] = {}
+        for row in rows:
+            try:
+                gpu_index = int(row["key"])
+                ts = int(row["ts"])
+            except (TypeError, ValueError):
+                continue
+            payload = parse_json(row.get("data"), {})
+            previous = prev_ts.get(gpu_index)
+            prev_ts[gpu_index] = ts
+            if previous is None:
+                continue
+            dt = max(0.0, min(float(ts - previous), 60.0))
+            if dt <= 0:
+                continue
+            util = float(payload.get("util") or 0)
+            bucket = ts - (ts % 3600)
+            rec = accum.setdefault((bucket, gpu_index), [0.0, 0.0, 0.0, 0.0])
+            rec[0] += dt
+            rec[1] += util * dt
+            rec[2] += (util / 100.0) * dt
+            rec[3] = max(rec[3], util)
+        if not accum:
+            return 0
+        now = utcnow()
+        payload_rows = [
+            (bucket, gpu_index, rec[0], rec[1], rec[2], rec[3], now)
+            for (bucket, gpu_index), rec in accum.items()
+        ]
+        with self._write_lock, self.connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO usage_gpu_overall_hourly(
+                    bucket_ts, gpu_index, sample_seconds, util_integral,
+                    busy_seconds, max_util, updated_at
+                ) VALUES(?,?,?,?,?,?,?)
+                ON CONFLICT(bucket_ts, gpu_index) DO UPDATE SET
+                    sample_seconds=sample_seconds + excluded.sample_seconds,
+                    util_integral=util_integral + excluded.util_integral,
+                    busy_seconds=busy_seconds + excluded.busy_seconds,
+                    max_util=MAX(max_util, excluded.max_util),
+                    updated_at=excluded.updated_at
+                """,
+                payload_rows,
+            )
+            conn.commit()
+        return len(payload_rows)
 
     # ------------------------------------------------------------------
     # Idle GPU workload (optional fallback workload, e.g. a batch job)
