@@ -247,6 +247,7 @@ Authorization: Bearer <FASTAI_NODE_TOKEN>
 
 ```text
 GET    /api/node/info                                      节点信息、GPU、容量、收益摘要
+GET    /api/node/images                                    节点本地镜像列表（控制端创建实例下拉选择）
 GET    /api/node/instances                                 实例列表与容量
 POST   /api/node/instances                                 创建实例
 GET    /api/node/instances/{instance_id}                   实例详情（含连接信息与事件）

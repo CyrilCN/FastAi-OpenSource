@@ -2508,6 +2508,15 @@ def node_info():
     }
 
 
+@app.get("/api/node/images", dependencies=[Depends(verify_node_token)])
+def node_images():
+    return {
+        "images": DOCKER.list_images(),
+        "base_image": settings.default_image,
+        "base_image_ready": DOCKER.image_exists(settings.default_image),
+    }
+
+
 @app.get("/api/node/instances", dependencies=[Depends(verify_node_token)])
 def node_instances():
     return api_instances()
