@@ -16,6 +16,9 @@
 
 > 本仓库只包含开源的节点端。私有控制端（FastAI-Control）不包含在本仓库中，也不对外发布。
 
+> 📘 **节点部署与使用手册（PDF）**：[docs/FastAi-Node-Guide.pdf](docs/FastAi-Node-Guide.pdf)
+> 包含架构与隐私隔离、端口与防火墙、安装部署、基础镜像、控制端接入、实例分发、GPU 用量与占用卡时、运维注意事项、API 速查和项目地址。
+
 ---
 
 ## 1. 架构
@@ -400,6 +403,8 @@ FastAi-OpenSource/
 │   ├── fastai-daemon.json   # 第二 Docker daemon 模板
 │   ├── fastai-docker.service
 │   └── fastai-panel.service
+├── docs/
+│   └── FastAi-Node-Guide.pdf   # 节点部署与使用手册（PDF）
 ├── tests/
 ├── .env.example
 ├── requirements.txt
