@@ -181,6 +181,80 @@ class QuotaManager:
             self._usage_cache[key] = (now, result)
         return result
 
+    def backup_workspace(
+        self, project_id: int, path: Path, backup_dir: str, backup_name: str
+    ) -> dict:
+        if self._mode != "xfs":
+            return {
+                "ok": False,
+                "message": self._last_error or "配额助手不可用，无法移动工作区",
+            }
+        with self._lock:
+            try:
+                proc = self._helper(
+                    "backup",
+                    str(int(project_id or 0)),
+                    str(path),
+                    str(backup_dir),
+                    backup_name,
+                    timeout=14400,
+                )
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "message": str(exc)}
+            if proc.returncode != 0:
+                message = (proc.stderr or proc.stdout or "备份移动失败").strip()
+                return {"ok": False, "message": message}
+            self._usage_cache.pop(str(path), None)
+            return {"ok": True, "message": ""}
+
+    def restore_workspace(
+        self, backup_dir: str, backup_name: str, target_path: Path
+    ) -> dict:
+        if self._mode != "xfs":
+            return {
+                "ok": False,
+                "message": self._last_error or "配额助手不可用，无法恢复工作区",
+            }
+        try:
+            proc = self._helper(
+                "restore",
+                str(backup_dir),
+                backup_name,
+                str(target_path),
+                timeout=14400,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "message": str(exc)}
+        if proc.returncode != 0:
+            return {
+                "ok": False,
+                "message": (proc.stderr or proc.stdout or "恢复工作区失败").strip(),
+            }
+        self._usage_cache.pop(str(target_path), None)
+        return {"ok": True, "message": ""}
+
+    def remove_backup(self, backup_dir: str, backup_name: str) -> dict:
+        if self._mode != "xfs":
+            return {
+                "ok": False,
+                "message": self._last_error or "配额助手不可用，无法清理备份",
+            }
+        try:
+            proc = self._helper(
+                "remove-backup",
+                str(backup_dir),
+                backup_name,
+                timeout=14400,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "message": str(exc)}
+        if proc.returncode != 0:
+            return {
+                "ok": False,
+                "message": (proc.stderr or proc.stdout or "清理备份失败").strip(),
+            }
+        return {"ok": True, "message": ""}
+
     def invalidate(self, path: Path) -> None:
         with self._lock:
             self._usage_cache.pop(str(path), None)

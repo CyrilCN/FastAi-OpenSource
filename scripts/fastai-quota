@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 def _load_config() -> dict[str, str]:
@@ -67,10 +68,12 @@ def xfs_quota(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def validate_id(raw: str) -> int:
+def validate_id(raw: str, allow_zero: bool = False) -> int:
     if not raw.isdigit():
         die("project id must be numeric", 65)
     value = int(raw)
+    if allow_zero and value == 0:
+        return 0
     if not ID_MIN <= value <= ID_MAX:
         die(f"project id outside allowed range {ID_MIN}-{ID_MAX}", 65)
     return value
@@ -183,9 +186,154 @@ def command_usage(pid: int, limit_gb: str, path: str | None = None) -> None:
     print(json.dumps({"used_bytes": used_bytes, "limit_bytes": limit_bytes}))
 
 
+FORBIDDEN_BACKUP_PREFIXES = (
+    "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc",
+    "/root", "/run", "/sbin", "/sys", "/usr", "/var/lib/docker",
+    "/var/lib/containerd",
+)
+
+
+def validate_backup_base(raw: str, source_path: Path | None = None) -> Path:
+    if not raw or "\n" in raw or "\r" in raw:
+        die("invalid backup directory", 76)
+    raw_path = Path(raw)
+    if not raw_path.is_absolute():
+        die("backup directory must be an absolute path", 76)
+    base = raw_path.resolve()
+    if base == Path("/"):
+        die("backup directory cannot be /", 76)
+    for prefix in FORBIDDEN_BACKUP_PREFIXES:
+        forbidden = Path(prefix)
+        if base == forbidden or base.is_relative_to(forbidden):
+            die(f"backup directory cannot be inside protected path: {prefix}", 76)
+    for workspace_base in BASES:
+        if (
+            base == workspace_base
+            or base.is_relative_to(workspace_base)
+            or workspace_base.is_relative_to(base)
+        ):
+            die("backup directory must not overlap workspace roots", 76)
+    parent = base.parent
+    if not parent.exists() or not parent.is_dir():
+        die(
+            "backup directory parent must exist (mount/prepare it first; no format/quota init needed)",
+            76,
+        )
+    if base.exists() and not base.is_dir():
+        die("backup path exists and is not a directory", 76)
+    probe = base if base.exists() else parent
+    if source_path is not None:
+        source_mount = mount_for(source_path)
+        try:
+            if os.stat(probe).st_dev == os.stat(source_mount).st_dev:
+                die(
+                    "backup directory must be on a different filesystem from the workspace disk",
+                    77,
+                )
+        except OSError as exc:
+            die(f"cannot inspect filesystem for backup directory: {exc}", 77)
+    return base
+
+
+def validate_backup_name(name: str) -> str:
+    if (
+        not name
+        or name in {".", ".."}
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+        or "\n" in name
+    ):
+        die("invalid backup name", 78)
+    return name
+
+
+def _cp_a(src: Path, dest: Path, contents_only: bool = False) -> None:
+    if contents_only:
+        cmd = ["cp", "-a", "--reflink=auto", f"{src}/.", str(dest) + "/"]
+    else:
+        cmd = ["cp", "-a", "--reflink=auto", str(src), str(dest)]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        die(
+            "copy failed: " + (proc.stderr or proc.stdout or "cp error").strip(),
+            80,
+        )
+
+
+def command_backup(pid: int, src_raw: str, backup_dir_raw: str, name: str) -> None:
+    src = validate_path(src_raw)
+    if not src.exists() or src.is_symlink() or not src.is_dir():
+        die("source workspace directory does not exist", 79)
+    name = validate_backup_name(name)
+    base = validate_backup_base(backup_dir_raw, src)
+    base.mkdir(parents=True, exist_ok=True)
+    try:
+        parent_gid = os.stat(src.parent).st_gid
+        os.chown(base, 0, parent_gid)
+        os.chmod(base, 0o750)
+    except OSError:
+        try:
+            os.chmod(base, 0o711)
+        except OSError:
+            pass
+    dest = base / name
+    if dest.exists() or dest.is_symlink():
+        die("backup destination already exists", 79)
+    tmp = base / f".{name}.tmp-{os.getpid()}-{int(time.time())}"
+    if tmp.exists() or tmp.is_symlink():
+        remove_path(tmp) if tmp not in BASES else die("invalid temp path", 79)
+    try:
+        _cp_a(src, tmp)
+        os.rename(tmp, dest)
+    except SystemExit:
+        if tmp.exists() or tmp.is_symlink():
+            shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    try:
+        mount = mount_for(src)
+        if pid > 0:
+            xfs_quota("-x", "-c", f"limit -p bsoft=0 bhard=0 {pid}", str(mount))
+            xfs_quota("-x", "-c", f"project -C -p {src} {pid}", str(mount))
+        remove_path(src)
+    except Exception as exc:  # noqa: BLE001
+        die(f"backup copied to {dest}, but source cleanup failed: {exc}", 81)
+    print(json.dumps({"ok": True, "backup_path": str(dest)}))
+
+
+def command_restore(backup_dir_raw: str, name: str, dest_raw: str) -> None:
+    name = validate_backup_name(name)
+    dest = validate_path(dest_raw)
+    base = validate_backup_base(backup_dir_raw, dest)
+    src = base / name
+    if src.is_symlink() or not src.is_dir():
+        die("backup source directory not found", 82)
+    if not dest.exists() or dest.is_symlink() or not dest.is_dir():
+        die("restore destination workspace directory does not exist", 83)
+    try:
+        if any(dest.iterdir()):
+            die("restore destination workspace is not empty", 84)
+    except OSError as exc:
+        die(f"cannot inspect restore destination: {exc}", 84)
+    _cp_a(src, dest, contents_only=True)
+    print(json.dumps({"ok": True, "restored_to": str(dest), "backup_path": str(src)}))
+
+
+def command_remove_backup(backup_dir_raw: str, name: str) -> None:
+    name = validate_backup_name(name)
+    base = validate_backup_base(backup_dir_raw, None)
+    src = base / name
+    if src == base or src.parent != base:
+        die("invalid backup path", 85)
+    if not src.exists() and not src.is_symlink():
+        die("backup path not found", 85)
+    remove_path(src)
+    print(json.dumps({"ok": True, "removed": str(src)}))
+
+
 def main(argv: list[str]) -> None:
     if len(argv) < 2:
-        die("usage: fastai-quota ping|set|clear|usage ...", 64)
+        die("usage: fastai-quota ping|set|clear|usage|backup|restore|remove-backup ...", 64)
     cmd = argv[1]
     if cmd == "ping":
         check_mount()
@@ -193,6 +341,22 @@ def main(argv: list[str]) -> None:
         if proc.returncode != 0:
             die((proc.stderr or proc.stdout or "xfs_quota failed").strip(), 69)
         print("ok")
+        return
+    if cmd == "backup":
+        if len(argv) < 6:
+            die("usage: fastai-quota backup <project_id|0> <src_path> <backup_dir> <name>", 64)
+        pid = validate_id(argv[2], allow_zero=True)
+        command_backup(pid, argv[3], argv[4], argv[5])
+        return
+    if cmd == "restore":
+        if len(argv) < 5:
+            die("usage: fastai-quota restore <backup_dir> <name> <dest_path>", 64)
+        command_restore(argv[2], argv[3], argv[4])
+        return
+    if cmd == "remove-backup":
+        if len(argv) < 4:
+            die("usage: fastai-quota remove-backup <backup_dir> <name>", 64)
+        command_remove_backup(argv[2], argv[3])
         return
     if cmd == "remove":
         # Root-only workspace removal for orphan directories with no known

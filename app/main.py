@@ -60,6 +60,7 @@ from .models import (
     PowerLimitUpdate,
     SecretReset,
     SettingsUpdate,
+    WorkspaceBackupRequest,
 )
 from .monitor import Monitor
 from .quota import QuotaManager
@@ -550,6 +551,16 @@ def _retained_workspace_items() -> list[dict]:
             }
         )
     return result
+
+
+def _backup_dir_value(value: str | None) -> str:
+    raw = (value or os.getenv("FASTAI_WORKSPACE_BACKUP_DIR", "") or "").strip()
+    if not raw:
+        return ""
+    path = Path(raw)
+    if not path.is_absolute():
+        raise HTTPException(status_code=400, detail="备份目录必须是绝对路径")
+    return str(path.resolve())
 
 
 def _workspace_usage_bytes(path: Path, project_id: int, disk_gb: int) -> int:
@@ -1110,6 +1121,34 @@ def _create_instance(request: Request, payload: InstanceCreate) -> dict:
         )
     if payload.shm_gb and payload.shm_gb > payload.memory_gb:
         raise HTTPException(status_code=400, detail="共享内存不能大于内存上限")
+    if payload.reuse_instance_id and payload.restore_backup_id:
+        raise HTTPException(
+            status_code=400, detail="不能同时复用本地 workspace 和恢复备份 workspace"
+        )
+    restore_backup: dict | None = None
+    if payload.restore_backup_id:
+        restore_backup = DB.get_workspace_backup(payload.restore_backup_id)
+        if restore_backup is None or restore_backup.get("status") != "stored":
+            raise HTTPException(status_code=404, detail="备份 workspace 不存在或已恢复")
+        backup_path = Path(str(restore_backup.get("backup_path") or ""))
+        if not backup_path.is_dir():
+            raise HTTPException(status_code=400, detail="备份目录中的 workspace 不存在")
+        backup_used = int(restore_backup.get("size_bytes") or 0)
+        if backup_used <= 0:
+            try:
+                proc = run_cmd(["du", "-sb", str(backup_path)], timeout=30)
+                if proc.returncode == 0 and proc.stdout.strip():
+                    backup_used = int(proc.stdout.split()[0])
+            except Exception:  # noqa: BLE001
+                pass
+        if backup_used > int(payload.disk_gb) * GIB:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"备份 workspace 已使用 {backup_used / GIB:.2f} GB，"
+                    f"超过申请配额 {payload.disk_gb} GB"
+                ),
+            )
     reuse = (
         _reuse_source(payload.reuse_instance_id, payload.disk_gb)
         if payload.reuse_instance_id
@@ -1221,6 +1260,27 @@ def _create_instance(request: Request, payload: InstanceCreate) -> dict:
                     seq, slug, payload.disk_gb, workspace_root=pool["root"]
                 )
             )
+            if restore_backup is not None:
+                restored = QUOTA.restore_workspace(
+                    str(restore_backup["backup_dir"]),
+                    str(restore_backup["backup_name"]),
+                    workspace,
+                )
+                if not restored.get("ok"):
+                    raise HTTPException(
+                        status_code=500,
+                        detail="恢复 workspace 备份失败："
+                        + str(restored.get("message") or ""),
+                    )
+                quota_result = QUOTA.set_limit(
+                    project_id, workspace, payload.disk_gb
+                )
+                if settings.quota_mode == "xfs" and not quota_result.get("ok"):
+                    raise HTTPException(
+                        status_code=500,
+                        detail="恢复 workspace 后的磁盘配额设置失败："
+                        + str(quota_result.get("message") or ""),
+                    )
         DB.update_instance(
             instance_id,
             workspace_path=str(workspace),
@@ -1267,11 +1327,35 @@ def _create_instance(request: Request, payload: InstanceCreate) -> dict:
                 # The active-path check still protects the workspace; the
                 # claim is only for the retained-workspace picker.
                 log.warning("claim reused workspace failed: %s", exc)
+        warnings = (
+            []
+            if quota_result.get("hard")
+            else [quota_result.get("message", "软配额模式")]
+        )
+        if restore_backup is not None:
+            removal = QUOTA.remove_backup(
+                str(restore_backup["backup_dir"]),
+                str(restore_backup["backup_name"]),
+            )
+            if removal.get("ok"):
+                DB.mark_workspace_backup_restored(
+                    str(restore_backup["id"]), instance_id
+                )
+                DB.add_event(
+                    "恢复工作区备份",
+                    f"{restore_backup.get('original_name', '')} -> {workspace}",
+                    instance_id=instance_id,
+                    ip=client_ip(request),
+                )
+            else:
+                warnings.append(
+                    "实例已创建，但清理备份源失败：" + str(removal.get("message") or "")
+                )
         return {
             "ok": True,
             "instance": data,
             "quota": quota_result,
-            "warnings": [] if quota_result.get("hard") else [quota_result.get("message", "软配额模式")],
+            "warnings": warnings,
         }
     except HTTPException:
         _cleanup_failed_create(
@@ -2655,6 +2739,113 @@ def node_delete_workspace(
     request: Request, path: str = Query(..., min_length=1)
 ):
     return api_delete_workspace(request, path)
+
+
+@app.get("/api/node/workspaces/backups", dependencies=[Depends(verify_node_token)])
+def node_workspace_backups(backup_dir: str = Query("")):
+    resolved = _backup_dir_value(backup_dir)
+    if not resolved:
+        return {
+            "configured": False,
+            "backup_dir": "",
+            "backups": [],
+            "message": "未绑定工作区备份目录",
+        }
+    records = DB.list_workspace_backups(resolved)
+    backups = []
+    for record in records:
+        path = Path(str(record.get("backup_path") or ""))
+        item = dict(record)
+        item["exists"] = path.is_dir()
+        item["used_gb"] = round(int(record.get("size_bytes") or 0) / GIB, 2)
+        backups.append(item)
+    base = Path(resolved)
+    return {
+        "configured": True,
+        "backup_dir": resolved,
+        "backup_dir_exists": base.is_dir(),
+        "backup_dir_parent_exists": base.parent.is_dir(),
+        "backups": backups,
+    }
+
+
+@app.post("/api/node/workspaces/backup", dependencies=[Depends(verify_node_token)])
+def node_backup_workspace(request: Request, payload: WorkspaceBackupRequest):
+    backup_dir = _backup_dir_value(payload.backup_dir)
+    if not backup_dir:
+        raise HTTPException(
+            status_code=400,
+            detail="未绑定工作区备份目录，请先在控制端编辑节点并设置备份目录",
+        )
+    path = _safe_workspace_path(payload.path)
+    if path is None:
+        raise HTTPException(status_code=400, detail="无效的工作区路径")
+    with CREATE_LOCK:
+        items = _workspace_items()
+        item = next((entry for entry in items if entry["path"] == str(path)), None)
+        if item is None:
+            raise HTTPException(status_code=404, detail="工作区不存在")
+        if item["status"] not in {"retained", "orphan"} or not item.get("can_delete"):
+            raise HTTPException(
+                status_code=409,
+                detail=item.get("delete_block_reason")
+                or "只有已保留或孤立的工作区可以移动到备份目录",
+            )
+        if str(path) in _active_workspace_paths():
+            raise HTTPException(
+                status_code=409, detail="工作区正被实例使用，不能移动到备份目录"
+            )
+        base_path = Path(backup_dir)
+        base_name = item["name"] or path.name
+        backup_name = base_name
+        attempt = 1
+        while (base_path / backup_name).exists() or DB.one(
+            "SELECT id FROM workspace_backups WHERE backup_dir=? AND backup_name=? AND status='stored'",
+            (backup_dir, backup_name),
+        ):
+            backup_name = f"{base_name}-{short_id()}"
+            attempt += 1
+            if attempt > 20:
+                raise HTTPException(status_code=500, detail="无法生成唯一备份名称")
+        backup_id = short_id()
+        record_data = {
+            "id": backup_id,
+            "backup_dir": backup_dir,
+            "backup_name": backup_name,
+            "backup_path": str(base_path / backup_name),
+            "original_path": str(path),
+            "original_name": item["name"],
+            "instance_id": item.get("instance_id") or None,
+            "project_id": int(item.get("project_id") or 0),
+            "disk_gb": int(item.get("disk_gb") or 0),
+            "size_bytes": int(item.get("used_bytes") or 0),
+            "status": "pending",
+        }
+        DB.insert_workspace_backup(record_data)
+        result = QUOTA.backup_workspace(
+            int(item.get("project_id") or 0),
+            path,
+            backup_dir,
+            backup_name,
+        )
+        if not result.get("ok"):
+            DB.delete_workspace_backup(backup_id)
+            raise HTTPException(
+                status_code=500,
+                detail="移动到备份目录失败：" + str(result.get("message") or ""),
+            )
+        DB.update_workspace_backup(backup_id, status="stored")
+        DB.add_event(
+            "移动工作区到备份",
+            f"{item['name']} -> {backup_dir} ({backup_name})",
+            instance_id=item.get("instance_id") or None,
+            ip=client_ip(request),
+        )
+        record = DB.get_workspace_backup(backup_id)
+        if record:
+            record["exists"] = Path(str(record["backup_path"])).is_dir()
+            record["used_gb"] = round(int(record.get("size_bytes") or 0) / GIB, 2)
+        return {"ok": True, "backup": record}
 
 
 @app.get("/api/node/rentals", dependencies=[Depends(verify_node_token)])

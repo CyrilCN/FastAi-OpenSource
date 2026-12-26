@@ -113,6 +113,26 @@ CREATE TABLE IF NOT EXISTS usage_gpu_overall_hourly (
 CREATE INDEX IF NOT EXISTS idx_usage_gpu_overall_bucket
     ON usage_gpu_overall_hourly(bucket_ts);
 
+CREATE TABLE IF NOT EXISTS workspace_backups (
+    id                    TEXT PRIMARY KEY,
+    backup_dir            TEXT NOT NULL,
+    backup_name           TEXT NOT NULL,
+    backup_path           TEXT NOT NULL,
+    original_path         TEXT NOT NULL,
+    original_name         TEXT NOT NULL,
+    instance_id           TEXT,
+    project_id            INTEGER NOT NULL DEFAULT 0,
+    disk_gb               INTEGER NOT NULL DEFAULT 0,
+    size_bytes            INTEGER NOT NULL DEFAULT 0,
+    status                TEXT NOT NULL DEFAULT 'stored',
+    created_at            TEXT NOT NULL,
+    restored_at           TEXT,
+    restored_instance_id  TEXT,
+    UNIQUE(backup_dir, backup_name)
+);
+CREATE INDEX IF NOT EXISTS idx_workspace_backups_status
+    ON workspace_backups(status, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS idle_gpus (
     gpu_index    INTEGER PRIMARY KEY,
     enabled      INTEGER NOT NULL DEFAULT 0,
@@ -534,6 +554,63 @@ class Database:
             )
             conn.commit()
         return len(payload_rows)
+
+    # ------------------------------------------------------------------
+    # Backed-up workspaces (moved off the workspace disks)
+    # ------------------------------------------------------------------
+    def insert_workspace_backup(self, data: dict) -> dict:
+        payload = dict(data)
+        payload.setdefault("status", "stored")
+        payload.setdefault("created_at", utcnow())
+        columns = ", ".join(payload.keys())
+        placeholders = ", ".join("?" for _ in payload)
+        self.execute(
+            f"INSERT INTO workspace_backups({columns}) VALUES({placeholders})",
+            list(payload.values()),
+        )
+        return self.get_workspace_backup(str(payload["id"]))  # type: ignore[return-value]
+
+    def get_workspace_backup(self, backup_id: str) -> dict | None:
+        return self.one("SELECT * FROM workspace_backups WHERE id=?", (backup_id,))
+
+    def list_workspace_backups(
+        self, backup_dir: str | None = None, status: str | None = "stored"
+    ) -> list[dict]:
+        clauses = []
+        params: list = []
+        if backup_dir is not None:
+            clauses.append("backup_dir=?")
+            params.append(backup_dir)
+        if status is not None:
+            clauses.append("status=?")
+            params.append(status)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        return self.all(
+            f"SELECT * FROM workspace_backups{where} ORDER BY created_at DESC, id DESC",
+            params,
+        )
+
+    def update_workspace_backup(self, backup_id: str, **fields: Any) -> None:
+        if not fields:
+            return
+        assignments = ", ".join(f"{key}=?" for key in fields)
+        self.execute(
+            f"UPDATE workspace_backups SET {assignments} WHERE id=?",
+            (*fields.values(), backup_id),
+        )
+
+    def delete_workspace_backup(self, backup_id: str) -> None:
+        self.execute("DELETE FROM workspace_backups WHERE id=?", (backup_id,))
+
+    def mark_workspace_backup_restored(
+        self, backup_id: str, instance_id: str
+    ) -> None:
+        now = utcnow()
+        self.execute(
+            "UPDATE workspace_backups SET status='restored', restored_at=?, "
+            "restored_instance_id=? WHERE id=?",
+            (now, instance_id, backup_id),
+        )
 
     # ------------------------------------------------------------------
     # Idle GPU workload (optional fallback workload, e.g. a batch job)

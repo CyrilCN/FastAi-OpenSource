@@ -266,6 +266,8 @@ POST   /api/node/instances/{instance_id}/reset-secret      重置 SSH / Jupyter 
 GET    /api/node/instances/{instance_id}/logs?tail=200     容器日志
 GET    /api/node/workspaces                                工作区列表与容量状态
 DELETE /api/node/workspaces?path=...                       删除已保留 / 孤立工作区（使用中或缺失目录会被拒绝）
+GET    /api/node/workspaces/backups?backup_dir=...         备份目录中的 workspace 列表
+POST   /api/node/workspaces/backup                         移动已保留 / 孤立 workspace 到备份目录（body: path, backup_dir）
 GET    /api/node/rentals                                   出租历史与估算收益
 GET    /api/node/usage?range=24h|3d|7d                     按日期/小时 GPU 用量与利用率统计
 ```
@@ -283,6 +285,7 @@ GPU 用量口径：
 - 总 GPU 占用卡时 = 各物理 GPU 占用卡时之和；每张 GPU 单独显示占用卡时（`occupied_gpu_hours` / `busy_gpu_hours`）、平均利用率、最大利用率、分配卡时与实例占用卡时
 - 节点所有 GPU 的历史平均利用率（最近 7 天）会从原有 30 秒 metrics 自动回填一次；按实例 GPU 用时从本版本启动后开始记录
 - 分布式部署时节点只保存控制端下发的通用匿名序号（如 `N1-0020`）及技术规格；真实客户名称、联系方式、备注和实例名称只保存在控制端
+- 工作区备份：控制端可对不在使用中的已保留 / 孤立 workspace 调用 `POST /api/node/workspaces/backup`，通过 root 配额助手 `fastai-quota backup/restore/remove-backup` 移动到节点绑定的备份目录并释放工作盘空间；备份目录必须与工作区磁盘位于不同文件系统，仅自动创建目录，无需格式化或 XFS 配额初始化（上级目录需已存在）。独立调用节点 API 时可通过 `backup_dir` 参数指定，或设置环境变量 `FASTAI_WORKSPACE_BACKUP_DIR` 作为默认值。`POST /api/node/instances` 支持 `reuse_instance_id` 复用已保留工作区，以及 `restore_backup_id` 在创建实例时把备份 workspace 移动回工作盘恢复（实例创建成功后才清理备份源）
 
 示例：
 

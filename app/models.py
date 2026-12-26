@@ -30,6 +30,7 @@ class InstanceCreate(BaseModel):
     # Optional soft-deleted instance whose retained workspace should be reused
     # directly (no copy). The backend validates that it is not active/claimed.
     reuse_instance_id: str | None = Field(None, max_length=64)
+    restore_backup_id: str | None = Field(None, max_length=64)
 
     @field_validator("name")
     @classmethod
@@ -162,3 +163,8 @@ class SettingsUpdate(BaseModel):
 class PasswordChange(BaseModel):
     current_password: str = Field(..., min_length=1, max_length=128)
     new_password: str = Field(..., min_length=8, max_length=128)
+
+
+class WorkspaceBackupRequest(BaseModel):
+    path: str = Field(..., min_length=1, max_length=4096)
+    backup_dir: str = Field("", max_length=4096)
