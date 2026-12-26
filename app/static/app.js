@@ -31,6 +31,8 @@
     rentals: null,
     usage: null,
     usageRange: '24h',
+    usageStart: '',
+    usageEnd: '',
     nodeConnection: null,
     readOnly: false,
     stressRange: 30,
@@ -1914,6 +1916,16 @@
 
   const USAGE_RANGES = [['24h', '最近24小时'], ['3d', '最近3天'], ['7d', '最近7天']];
 
+  function usageBeijingInput(date) {
+    const parts = {};
+    new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Shanghai',
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hour12: false,
+    }).formatToParts(date).forEach((part) => { parts[part.type] = part.value; });
+    return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
+  }
+
   function fmtUsageHours(seconds) {
     const value = Number(seconds || 0) / 3600;
     if (!Number.isFinite(value)) return '0.00 h';
@@ -1937,10 +1949,18 @@
     const root = $('#view-root');
     if (!root) return;
     state.renderedView = 'usage';
+    if (!state.usageStart || !state.usageEnd) {
+      const now = new Date();
+      state.usageEnd = usageBeijingInput(now);
+      state.usageStart = usageBeijingInput(new Date(now.getTime() - 24 * 3600 * 1000));
+    }
     if (!state.usage || force) {
       root.innerHTML = '<div class="loading-state"><span class="spinner"></span><span>正在统计 GPU 用量…</span></div>';
+      const query = state.usageRange === 'custom'
+        ? `start=${encodeURIComponent(state.usageStart)}&end=${encodeURIComponent(state.usageEnd)}`
+        : `range=${encodeURIComponent(state.usageRange)}`;
       try {
-        state.usage = await api(`/api/usage?range=${encodeURIComponent(state.usageRange)}`);
+        state.usage = await api(`/api/usage?${query}`);
       } catch (error) {
         root.innerHTML = `<div class="alert alert-danger"><span class="alert-dot"></span><div class="alert-body"><strong>无法读取 GPU 用量统计</strong><div class="alert-detail">${escapeHtml(error.message)}</div></div></div>`;
         return;
@@ -1960,17 +1980,23 @@
             <h2>GPU 用量统计</h2>
             <p>按日期记录每个实例的 GPU 用时与 GPU 平均利用率；${data.series_granularity === 'hour' ? '最近 24 小时按小时展示' : '最近 3/7 天按日期展示'} · 时区 Asia/Shanghai</p>
           </div>
-          <div class="card-actions">
+          <div class="card-actions" style="flex-wrap:wrap;justify-content:flex-end">
             <div class="flex gap-6" style="flex-wrap:wrap">${usageRangeButtons(state.usageRange)}</div>
+            <div class="flex gap-6" style="flex-wrap:wrap;align-items:center">
+              <input type="datetime-local" class="input" id="usage-start" value="${escapeAttr(state.usageStart)}" step="60" style="width:190px" title="自定义开始时间（北京时间）">
+              <span class="muted small">至</span>
+              <input type="datetime-local" class="input" id="usage-end" value="${escapeAttr(state.usageEnd)}" step="60" style="width:190px" title="自定义结束时间（北京时间）">
+              <button class="btn btn-sm ${state.usageRange === 'custom' ? 'btn-primary' : ''}" data-action="usage-custom-range" type="button">${icon('clock')}查询时间段</button>
+            </div>
             <button class="btn btn-sm" data-action="refresh-usage" type="button">${icon('refresh')}刷新</button>
           </div>
         </div>
         <div class="card-body">
           <div class="kpi-grid">
             <div class="kpi">
-              <div class="kpi-top"><span class="kpi-label">GPU 总用时</span><span class="kpi-icon" style="color:var(--violet);background:var(--violet-soft)">${icon('gpu')}</span></div>
-              <div class="kpi-value">${fmtNum(summary.gpu_hours, 2)}<small> GPU·h</small></div>
-              <div class="kpi-sub"><span>实际占用 ${fmtNum(summary.busy_gpu_hours, 2)} GPU·h</span><span>${summary.gpu_count || 0} 张 GPU</span></div>
+              <div class="kpi-top"><span class="kpi-label">总 GPU 占用卡时</span><span class="kpi-icon" style="color:var(--violet);background:var(--violet-soft)">${icon('gpu')}</span></div>
+              <div class="kpi-value">${fmtNum(summary.occupied_gpu_hours, 2)}<small> GPU·h</small></div>
+              <div class="kpi-sub"><span>分配 GPU 用时 ${fmtNum(summary.gpu_hours, 2)} GPU·h</span><span>${summary.gpu_count || 0} 张 GPU</span></div>
             </div>
             <div class="kpi">
               <div class="kpi-top"><span class="kpi-label">实例运行时长</span><span class="kpi-icon" style="color:var(--accent);background:var(--accent-soft)">${icon('clock')}</span></div>
@@ -2017,13 +2043,48 @@
           </div>
         </section>
         <section class="card chart-card">
-          <div class="card-header"><div><h2>各实例 GPU 用时</h2><p>按日期 / 小时拆分每个实例的 GPU·h</p></div><span class="pill pill-muted">堆叠图</span></div>
+          <div class="card-header"><div><h2>每张 GPU 占用卡时</h2><p>按利用率折算的实际占用 GPU 卡时（GPU·h）</p></div><span class="pill pill-muted">${fmtNum(summary.occupied_gpu_hours, 2)} GPU·h</span></div>
           <div class="card-body">
-            <div class="chart-box"><canvas id="usage-instances"></canvas></div>
-            ${series.some((item) => Object.keys(item.instances || {}).length) ? '' : '<div class="chart-empty">区间内暂无运行中的实例 GPU 用时数据</div>'}
+            <div class="chart-box"><canvas id="usage-gpu-hours"></canvas></div>
+            <div class="chart-legend"><span><i style="background:#a78bfa"></i>占用卡时 (GPU·h)</span></div>
           </div>
         </section>
       </div>
+
+      <section class="card chart-card section-gap">
+        <div class="card-header"><div><h2>各实例 GPU 用时</h2><p>按日期 / 小时拆分每个实例的 GPU·h</p></div><span class="pill pill-muted">堆叠图</span></div>
+        <div class="card-body">
+          <div class="chart-box" style="height:240px"><canvas id="usage-instances"></canvas></div>
+          ${series.some((item) => Object.keys(item.instances || {}).length) ? '' : '<div class="chart-empty">区间内暂无运行中的实例 GPU 用时数据</div>'}
+        </div>
+      </section>
+
+      <section class="card section-gap">
+        <div class="card-header">
+          <div><h2>每张 GPU 占用卡时明细</h2><p>占用卡时 = Σ(采样利用率% / 100 × 采样间隔) / 3600；同时显示平均利用率与运行实例分配卡时</p></div>
+          <span class="pill pill-muted">${gpuList.length} 张</span>
+        </div>
+        <div class="card-body">
+          <div class="table-wrap">
+            <table class="data">
+              <thead><tr><th>GPU</th><th>占用卡时（GPU·h）</th><th>全时段平均利用率</th><th>最大利用率</th><th>分配卡时（实例运行）</th><th>实例分配期间平均利用率</th><th>实例占用卡时</th></tr></thead>
+              <tbody>
+                ${gpuList.length ? gpuList.map((gpu) => `
+                  <tr>
+                    <td><strong>${escapeHtml(gpu.label || ('GPU' + gpu.gpu_index))}</strong></td>
+                    <td><strong>${fmtNum(gpu.occupied_gpu_hours ?? gpu.busy_gpu_hours, 2)} GPU·h</strong></td>
+                    <td>${fmtPct(gpu.avg_util_pct || 0, 2)}</td>
+                    <td>${fmtPct(gpu.max_util_pct || 0, 1)}</td>
+                    <td>${fmtNum(gpu.assigned_gpu_hours || 0, 2)} GPU·h</td>
+                    <td>${fmtPct(gpu.assigned_avg_util_pct || 0, 2)}</td>
+                    <td>${fmtNum(gpu.assigned_busy_gpu_hours || 0, 2)} GPU·h</td>
+                  </tr>
+                `).join('') : '<tr><td colspan="7"><div class="table-empty">暂无 GPU 统计</div></td></tr>'}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
 
       <section class="card section-gap">
         <div class="card-header">
@@ -2086,7 +2147,7 @@
           labels,
           datasets: [
             { label: 'GPU 用时 (GPU·h)', data: series.map((s) => Number(s.gpu_hours || 0)), backgroundColor: 'rgba(34,211,238,.58)', borderRadius: 4 },
-            { label: '实际占用 (GPU·h)', data: series.map((s) => Number(s.busy_gpu_hours || 0)), backgroundColor: 'rgba(167,139,250,.65)', borderRadius: 4 },
+            { label: '实际占用 (GPU·h)', data: series.map((s) => Number(s.occupied_gpu_hours ?? s.busy_gpu_hours ?? 0)), backgroundColor: 'rgba(167,139,250,.65)', borderRadius: 4 },
           ],
         },
         options: { ...baseOptions, scales: { x: baseOptions.scales.x, y: { ...baseOptions.scales.y, ticks: { callback: (v) => `${v}h`, font: { size: 10 } } } } },
@@ -2118,6 +2179,19 @@
           ],
         },
         options: { ...baseOptions, scales: { x: baseOptions.scales.x, y: { ...baseOptions.scales.y, min: 0, max: 100, ticks: { callback: (v) => `${v}%`, font: { size: 10 } } } } },
+      });
+    }
+    const gpuHoursCanvas = $('#usage-gpu-hours');
+    if (gpuHoursCanvas) {
+      state.charts.usageGpuHours = new Chart(gpuHoursCanvas, {
+        type: 'bar',
+        data: {
+          labels: gpuList.map((gpu) => gpu.label || `GPU${gpu.gpu_index}`),
+          datasets: [
+            { label: '占用卡时 (GPU·h)', data: gpuList.map((gpu) => Number(gpu.occupied_gpu_hours ?? gpu.busy_gpu_hours ?? 0)), backgroundColor: 'rgba(167,139,250,.65)', borderRadius: 4 },
+          ],
+        },
+        options: { ...baseOptions, plugins: { ...baseOptions.plugins, legend: { display: true, position: 'bottom' } }, scales: { x: baseOptions.scales.x, y: { ...baseOptions.scales.y, ticks: { callback: (v) => `${v}h`, font: { size: 10 } } } } },
       });
     }
     const instancesCanvas = $('#usage-instances');
@@ -4000,6 +4074,18 @@
         state.usage = null;
         renderUsage(true);
       }
+      return;
+    }
+    if (action === 'usage-custom-range') {
+      const start = $('#usage-start')?.value || '';
+      const end = $('#usage-end')?.value || '';
+      if (!start || !end) { toast('请选择自定义开始和结束时间', 'warning'); return; }
+      if (start >= end) { toast('结束时间必须晚于开始时间', 'warning'); return; }
+      state.usageStart = start;
+      state.usageEnd = end;
+      state.usageRange = 'custom';
+      state.usage = null;
+      renderUsage(true);
       return;
     }
     if (action === 'refresh-usage') { state.usage = null; renderUsage(true); return; }

@@ -20,6 +20,25 @@ def normalize_range(value: str | None) -> str:
     return "24h" if raw == "1d" else raw
 
 
+def parse_local_datetime(value: str | None) -> int | None:
+    """Parse YYYY-MM-DD or YYYY-MM-DDTHH:MM[:SS] in Asia/Shanghai."""
+    if value is None or str(value).strip() == "":
+        return None
+    text = str(value).strip()
+    try:
+        if len(text) == 10:
+            parsed = datetime.fromisoformat(text).replace(tzinfo=TZ)
+        else:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=TZ)
+            else:
+                parsed = parsed.astimezone(TZ)
+        return int(parsed.timestamp())
+    except ValueError as exc:
+        raise ValueError("时间格式应为 YYYY-MM-DDTHH:MM") from exc
+
+
 def _pct(numerator: float, denominator: float) -> float:
     """Average utilization: inputs are percent-seconds / seconds."""
     if denominator <= 0:
@@ -47,6 +66,7 @@ def _empty_acc() -> dict[str, Any]:
         "busy_gpu_seconds": 0.0,
         "overall_sample_seconds": 0.0,
         "overall_util_integral": 0.0,
+        "overall_busy_seconds": 0.0,
     }
 
 
@@ -56,54 +76,91 @@ def build_usage_report(
     *,
     gpu_indices: list[int] | None = None,
     now: float | None = None,
+    start_ts: int | None = None,
+    end_ts: int | None = None,
 ) -> dict:
     """Build per-date / per-instance / per-GPU usage statistics.
 
     Data is recorded in hourly buckets, then aggregated into:
-    - hourly buckets for the rolling 24h range
-    - daily buckets for 3d / 7d ranges
+    - hourly buckets for the rolling 24h range / short custom ranges
+    - daily buckets for 3d / 7d ranges / longer custom ranges
     - daily per-instance records with per-GPU breakdown
     """
-    normalized = normalize_range(range_key)
-    days = RANGE_DAYS[normalized]
-    now_ts = float(now if now is not None else time.time())
-
-    if days == 1:
-        last_bucket = int(now_ts // 3600 * 3600)
-        first_bucket = last_bucket - 23 * 3600
-        since_ts = first_bucket
+    custom = start_ts is not None and end_ts is not None
+    if custom:
+        start_value = int(start_ts)
+        end_value = int(end_ts)
+        if end_value <= start_value:
+            raise ValueError("结束时间必须晚于开始时间")
+        if end_value - start_value > 366 * 86400:
+            raise ValueError("自定义时间段最长支持 366 天")
+        normalized = "custom"
+        now_ts = float(end_value)
+        range_seconds = float(end_value - start_value)
+        mode_hourly = range_seconds <= 48 * 3600
         buckets: list[tuple[Any, str, str, int | None]] = []
-        for index in range(24):
-            bucket = first_bucket + index * 3600
-            local = datetime.fromtimestamp(bucket, TZ)
-            buckets.append(
-                (
-                    bucket,
-                    local.strftime("%H:00"),
-                    local.date().isoformat(),
-                    local.hour,
+        if mode_hourly:
+            first_bucket = start_value - (start_value % 3600)
+            last_bucket = (end_value - 1) - ((end_value - 1) % 3600)
+            since_ts = first_bucket
+            query_until = last_bucket
+            for bucket in range(first_bucket, last_bucket + 1, 3600):
+                local = datetime.fromtimestamp(bucket, TZ)
+                buckets.append(
+                    (bucket, local.strftime("%H:00"), local.date().isoformat(), local.hour)
                 )
-            )
+        else:
+            start_date = datetime.fromtimestamp(start_value, TZ).date()
+            end_date = datetime.fromtimestamp(end_value - 1, TZ).date()
+            start_dt = datetime.combine(start_date, dt_time.min, tzinfo=TZ)
+            since_ts = int(start_dt.timestamp())
+            query_until = end_value
+            day = start_date
+            while day <= end_date:
+                key = day.isoformat()
+                buckets.append((key, key, key, None))
+                day += timedelta(days=1)
         bucket_keys = {item[0] for item in buckets}
         date_keys = sorted({item[2] for item in buckets})
-        mode_hourly = True
-        range_seconds = 24 * 3600.0
     else:
-        today = datetime.fromtimestamp(now_ts, TZ).date()
-        start_date = today - timedelta(days=days - 1)
-        start_dt = datetime.combine(start_date, dt_time.min, tzinfo=TZ)
-        since_ts = int(start_dt.timestamp())
-        buckets = []
-        for index in range(days):
-            day = start_date + timedelta(days=index)
-            key = day.isoformat()
-            buckets.append((key, key, key, None))
-        bucket_keys = {item[0] for item in buckets}
-        date_keys = [item[2] for item in buckets]
-        mode_hourly = False
-        range_seconds = float(days * DAY_SECONDS)
+        normalized = normalize_range(range_key)
+        days = RANGE_DAYS[normalized]
+        now_ts = float(now if now is not None else time.time())
+        start_value = None
+        end_value = None
+        if days == 1:
+            last_bucket = int(now_ts // 3600 * 3600)
+            first_bucket = last_bucket - 23 * 3600
+            since_ts = first_bucket
+            query_until = int(now_ts)
+            buckets = []
+            for index in range(24):
+                bucket = first_bucket + index * 3600
+                local = datetime.fromtimestamp(bucket, TZ)
+                buckets.append(
+                    (bucket, local.strftime("%H:00"), local.date().isoformat(), local.hour)
+                )
+            bucket_keys = {item[0] for item in buckets}
+            date_keys = sorted({item[2] for item in buckets})
+            mode_hourly = True
+            range_seconds = 24 * 3600.0
+        else:
+            today = datetime.fromtimestamp(now_ts, TZ).date()
+            start_date = today - timedelta(days=days - 1)
+            start_dt = datetime.combine(start_date, dt_time.min, tzinfo=TZ)
+            since_ts = int(start_dt.timestamp())
+            query_until = int(now_ts)
+            buckets = []
+            for index in range(days):
+                day = start_date + timedelta(days=index)
+                key = day.isoformat()
+                buckets.append((key, key, key, None))
+            bucket_keys = {item[0] for item in buckets}
+            date_keys = [item[2] for item in buckets]
+            mode_hourly = False
+            range_seconds = float(days * DAY_SECONDS)
 
-    rows = db.usage_hourly_rows(int(since_ts), int(now_ts))
+    rows = db.usage_hourly_rows(int(since_ts), int(query_until))
 
     bucket_acc: dict[Any, dict[str, Any]] = {
         item[0]: _empty_acc() for item in buckets
@@ -264,10 +321,12 @@ def build_usage_report(
         rec = bucket_acc[key]
         rec["overall_sample_seconds"] += sample_seconds
         rec["overall_util_integral"] += util_integral
+        rec["overall_busy_seconds"] += busy
         if day in date_acc:
             drec = date_acc[day]
             drec["overall_sample_seconds"] += sample_seconds
             drec["overall_util_integral"] += util_integral
+            drec["overall_busy_seconds"] += busy
         og = overall_gpu[gpu_index]
         og["sample_seconds"] += sample_seconds
         og["util_integral"] += util_integral
@@ -296,6 +355,7 @@ def build_usage_report(
                 "avg_util_pct": _pct(util_integral, sample_seconds),
                 "max_util_pct": round(float(og.get("max_util") or 0), 2),
                 "busy_gpu_hours": round(busy_seconds / 3600.0, 4),
+                "occupied_gpu_hours": round(busy_seconds / 3600.0, 4),
                 "assigned_running_seconds": round(assigned_running, 2),
                 "assigned_gpu_hours": round(assigned_running / 3600.0, 4),
                 "assigned_avg_util_pct": _pct(assigned_util, assigned_running),
@@ -354,6 +414,8 @@ def build_usage_report(
                 "assigned_util_integral": round(rec["assigned_util_integral"], 4),
                 "busy_gpu_seconds": round(rec["busy_gpu_seconds"], 2),
                 "busy_gpu_hours": round(rec["busy_gpu_seconds"] / 3600.0, 4),
+                "occupied_gpu_seconds": round(rec["overall_busy_seconds"], 2),
+                "occupied_gpu_hours": round(rec["overall_busy_seconds"] / 3600.0, 4),
                 "avg_gpu_util_pct": _pct(
                     rec["assigned_util_integral"], assigned_running
                 ),
@@ -382,6 +444,8 @@ def build_usage_report(
                 "gpu_hours": round(drec["gpu_seconds"] / 3600.0, 4),
                 "busy_gpu_seconds": round(busy_seconds, 2),
                 "busy_gpu_hours": round(busy_seconds / 3600.0, 4),
+                "occupied_gpu_seconds": round(drec["overall_busy_seconds"], 2),
+                "occupied_gpu_hours": round(drec["overall_busy_seconds"] / 3600.0, 4),
                 "assigned_running_seconds": round(assigned_running, 2),
                 "assigned_util_integral": round(drec["assigned_util_integral"], 4),
                 "avg_gpu_util_pct": _pct(
@@ -393,7 +457,7 @@ def build_usage_report(
                     drec["overall_util_integral"], drec["overall_sample_seconds"]
                 ),
                 "occupied_capacity_pct": _ratio_pct(
-                    busy_seconds, DAY_SECONDS * gpu_count
+                    drec["overall_busy_seconds"], DAY_SECONDS * gpu_count
                 )
                 if gpu_count
                 else 0.0,
@@ -492,6 +556,11 @@ def build_usage_report(
         for item in rows.get("gpu_overall", [])
         if bucket_key_for(int(item["bucket_ts"])) in bucket_keys
     )
+    total_overall_busy = sum(
+        float(item.get("busy_seconds") or 0)
+        for item in rows.get("gpu_overall", [])
+        if bucket_key_for(int(item["bucket_ts"])) in bucket_keys
+    )
     active_instance_ids = {item["instance_id"] for item in records}
     summary = {
         "gpu_count": gpu_count,
@@ -503,12 +572,14 @@ def build_usage_report(
         "assigned_util_integral": round(total_assigned_util, 4),
         "busy_gpu_seconds": round(total_busy_seconds, 2),
         "busy_gpu_hours": round(total_busy_seconds / 3600.0, 4),
+        "occupied_gpu_seconds": round(total_overall_busy, 2),
+        "occupied_gpu_hours": round(total_overall_busy / 3600.0, 4),
         "overall_sample_seconds": round(total_overall_sample, 2),
         "overall_util_integral": round(total_overall_util, 4),
         "avg_gpu_util_pct": _pct(total_assigned_util, total_assigned_running),
         "overall_gpu_util_pct": _pct(total_overall_util, total_overall_sample),
         "occupied_capacity_pct": _ratio_pct(
-            total_busy_seconds, range_seconds * gpu_count
+            total_overall_busy, range_seconds * gpu_count
         )
         if gpu_count
         else 0.0,
@@ -520,10 +591,11 @@ def build_usage_report(
     return {
         "ok": True,
         "range": normalized,
+        "custom": custom,
         "range_hours": round(range_seconds / 3600.0, 2),
         "timezone": "Asia/Shanghai",
-        "start_ts": int(since_ts),
-        "end_ts": int(now_ts),
+        "start_ts": int(start_value if custom else since_ts),
+        "end_ts": int(end_value if custom else now_ts),
         "start_date": buckets[0][2] if buckets else None,
         "end_date": buckets[-1][2] if buckets else None,
         "series_granularity": "hour" if mode_hourly else "day",

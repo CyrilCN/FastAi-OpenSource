@@ -64,7 +64,7 @@ from .models import (
 from .monitor import Monitor
 from .quota import QuotaManager
 from .stress import StressManager
-from .usage import build_usage_report
+from .usage import build_usage_report, parse_local_datetime
 from .tasks import TaskManager
 from .utils import (
     days_left,
@@ -2361,7 +2361,9 @@ def api_change_password(request: Request, payload: PasswordChange):
 # ----------------------------------------------------------------------
 # GPU / instance hourly usage report
 # ----------------------------------------------------------------------
-def usage_report_for(range_key: str) -> dict:
+def usage_report_for(
+    range_key: str, start: str | None = None, end: str | None = None
+) -> dict:
     overview = MONITOR.overview()
     gpu_indices: list[int] = []
     for gpu in overview.get("gpus") or []:
@@ -2369,12 +2371,35 @@ def usage_report_for(range_key: str) -> dict:
             gpu_indices.append(int(gpu.get("index")))
         except (TypeError, ValueError):
             continue
+    if start or end:
+        if not start or not end:
+            raise HTTPException(status_code=400, detail="自定义时间段需要同时提供开始和结束时间")
+        try:
+            start_ts = parse_local_datetime(start)
+            end_ts = parse_local_datetime(end)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if start_ts is None or end_ts is None or end_ts <= start_ts:
+            raise HTTPException(status_code=400, detail="结束时间必须晚于开始时间")
+        if end_ts - start_ts > 366 * 86400:
+            raise HTTPException(status_code=400, detail="自定义时间段最长支持 366 天")
+        return build_usage_report(
+            DB,
+            "custom",
+            gpu_indices=gpu_indices,
+            start_ts=start_ts,
+            end_ts=end_ts,
+        )
     return build_usage_report(DB, range_key, gpu_indices=gpu_indices)
 
 
 @app.get("/api/usage", dependencies=[Depends(api_auth)])
-def api_usage(range_key: str = Query("24h", alias="range")):
-    return usage_report_for(range_key)
+def api_usage(
+    range_key: str = Query("24h", alias="range"),
+    start: str | None = Query(None),
+    end: str | None = Query(None),
+):
+    return usage_report_for(range_key, start, end)
 
 
 # ----------------------------------------------------------------------
@@ -2626,8 +2651,12 @@ def node_rentals():
 
 
 @app.get("/api/node/usage", dependencies=[Depends(verify_node_token)])
-def node_usage(range_key: str = Query("24h", alias="range")):
-    return usage_report_for(range_key)
+def node_usage(
+    range_key: str = Query("24h", alias="range"),
+    start: str | None = Query(None),
+    end: str | None = Query(None),
+):
+    return usage_report_for(range_key, start, end)
 
 
 # ----------------------------------------------------------------------
