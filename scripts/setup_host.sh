@@ -19,6 +19,7 @@ BUILD_BASE="${BUILD_BASE:-no}"
 BASE_IMAGE="${BASE_IMAGE:-nvidia/cuda:13.0.0-base-ubuntu24.04}"
 ASSUME_YES="${ASSUME_YES:-no}"
 SKIP_DEPS="${SKIP_DEPS:-no}"
+KEEP_AUTO_UPDATES="${KEEP_AUTO_UPDATES:-no}"
 EXTRA_WORKSPACE_ROOTS="${FASTAI_EXTRA_WORKSPACE_ROOTS:-}"
 
 usage() {
@@ -35,14 +36,15 @@ Options:
   --mount=/mnt/...      Workspace mount point (default: $MOUNT).
   --data-root=/path     App data root, usually \$MOUNT/fastai (default: \$MOUNT/fastai).
   --user=NAME           OS user that runs the panel (default: sudo caller).
-  --build-base          Build fastai/base:latest after the daemon starts.
+  --build-base          Build fastai/base:latest on this node after the daemon starts.
   --base-image=IMAGE    Base image for docker/base build.
+  --keep-auto-updates   Keep Linux automatic APT updates enabled (default: disabled).
   --yes                 Skip the interactive ERASE confirmation.
   --skip-deps           Do not apt-get install xfsprogs/parted.
   -h, --help            Show this help.
 
 Environment:
-  DISK, MOUNT, DATA_ROOT, PANEL_USER, BUILD_BASE, BASE_IMAGE,
+  DISK, MOUNT, DATA_ROOT, PANEL_USER, BUILD_BASE, BASE_IMAGE, KEEP_AUTO_UPDATES,
   FASTAI_EXTRA_WORKSPACE_ROOTS (colon separated extra workspace roots)
 EOF
 }
@@ -52,6 +54,7 @@ for arg in "$@"; do
         --format) FORMAT="yes" ;;
         --no-format) FORMAT="no" ;;
         --build-base) BUILD_BASE="yes" ;;
+        --keep-auto-updates) KEEP_AUTO_UPDATES="yes" ;;
         --yes) ASSUME_YES="yes" ;;
         --skip-deps) SKIP_DEPS="yes" ;;
         --disk=*) DISK="${arg#*=}" ;;
@@ -209,6 +212,13 @@ if [[ "$OPTS" != *prjquota* ]]; then
     exit 4
 fi
 
+if [[ "$KEEP_AUTO_UPDATES" == "yes" ]]; then
+    echo "Keeping Linux automatic APT updates enabled (--keep-auto-updates)."
+else
+    echo "Disabling Linux automatic APT updates to protect running nodes/containers..."
+    bash "$PROJECT_DIR/scripts/disable_auto_updates.sh"
+fi
+
 getent group fastai >/dev/null || groupadd --system fastai
 getent group docker >/dev/null || groupadd --system docker
 if ! id fastai >/dev/null 2>&1; then
@@ -286,6 +296,14 @@ echo " Storage driver:   $STORAGE"
 echo " Docker socket:    unix:///run/fastai-docker.sock"
 echo " Detected GPUs:    $GPU_COUNT"
 echo " CPU topology:     ${CPU_INFO:-auto}"
+if [[ "$KEEP_AUTO_UPDATES" == "yes" ]]; then
+    echo " Auto updates:     kept enabled (--keep-auto-updates)"
+else
+    echo " Auto updates:     disabled (apt timers off, needrestart list-only)"
+fi
+if [[ "$BUILD_BASE" != "yes" ]]; then
+    echo " Base image:       fastai/base:latest NOT built (pass --build-base or build/pull manually)"
+fi
 echo
 echo " Next: sudo bash $PROJECT_DIR/scripts/install_panel.sh"
 echo "============================================================"

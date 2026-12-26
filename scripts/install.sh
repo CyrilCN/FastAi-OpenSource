@@ -23,6 +23,7 @@ PUBLIC_HOST="${PUBLIC_HOST:-}"
 ASSUME_YES="${ASSUME_YES:-no}"
 SKIP_SYSTEM_DEPS="${SKIP_SYSTEM_DEPS:-no}"
 SKIP_HOST="${SKIP_HOST:-no}"
+KEEP_AUTO_UPDATES="${KEEP_AUTO_UPDATES:-no}"
 
 usage() {
     cat <<EOF
@@ -37,7 +38,8 @@ Options:
   --user=NAME           Panel OS user (default: sudo caller).
   --port=8787           Panel HTTP port.
   --public-host=HOST    Host/IP used in generated SSH/Jupyter connection strings.
-  --build-base          Build fastai/base:latest after host setup.
+  --build-base          Build fastai/base:latest on this node after host setup.
+  --keep-auto-updates   Keep Linux automatic APT updates enabled (default: disabled).
   --yes                 Pass --yes to setup_host (skip ERASE prompt).
   --skip-system-deps    Do not apt-get install missing host dependencies.
   --skip-host           Only generate .env + install panel service (host already prepared).
@@ -50,6 +52,7 @@ for arg in "$@"; do
         --format) FORMAT="yes" ;;
         --no-format) FORMAT="no" ;;
         --build-base) BUILD_BASE="yes" ;;
+        --keep-auto-updates) KEEP_AUTO_UPDATES="yes" ;;
         --yes) ASSUME_YES="yes" ;;
         --skip-system-deps) SKIP_SYSTEM_DEPS="yes" ;;
         --skip-host) SKIP_HOST="yes" ;;
@@ -161,6 +164,9 @@ if [[ "$SKIP_HOST" != "yes" ]]; then
     if [[ "$BUILD_BASE" == "yes" ]]; then
         setup_args+=(--build-base)
     fi
+    if [[ "$KEEP_AUTO_UPDATES" == "yes" ]]; then
+        setup_args+=(--keep-auto-updates)
+    fi
     if [[ "$ASSUME_YES" == "yes" ]]; then
         setup_args+=(--yes)
     fi
@@ -169,6 +175,13 @@ if [[ "$SKIP_HOST" != "yes" ]]; then
     fi
     FASTAI_EXTRA_WORKSPACE_ROOTS="${FASTAI_EXTRA_WORKSPACE_ROOTS:-}" \
         bash "$PROJECT_DIR/scripts/setup_host.sh" "${setup_args[@]}"
+else
+    if [[ "$KEEP_AUTO_UPDATES" == "yes" ]]; then
+        echo "Keeping Linux automatic APT updates enabled (--keep-auto-updates)."
+    else
+        echo "Disabling Linux automatic APT updates to protect running nodes/containers..."
+        bash "$PROJECT_DIR/scripts/disable_auto_updates.sh"
+    fi
 fi
 
 if [[ -f "$PROJECT_DIR/.env" ]]; then
@@ -247,5 +260,20 @@ else
     echo "Keeping existing $PROJECT_DIR/.env"
 fi
 
+if [[ "$BUILD_BASE" == "yes" && "$SKIP_HOST" == "yes" ]]; then
+    echo "Building $BASE_IMAGE -> fastai/base:latest on this node ..."
+    docker -H unix:///run/fastai-docker.sock build \
+        -t fastai/base:latest \
+        --build-arg "BASE_IMAGE=$BASE_IMAGE" \
+        "$PROJECT_DIR/docker/base"
+fi
+
 PANEL_PORT="$PANEL_PORT" PANEL_USER="$PANEL_USER" \
     bash "$PROJECT_DIR/scripts/install_panel.sh"
+
+if command -v docker >/dev/null 2>&1 \
+    && ! docker -H unix:///run/fastai-docker.sock image inspect fastai/base:latest >/dev/null 2>&1; then
+    echo
+    echo "NOTE: base image fastai/base:latest is not present on this node."
+    echo "      Run install with --build-base, or build/pull an image before creating instances."
+fi

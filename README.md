@@ -116,6 +116,38 @@ FASTAI_READONLY_UI=1
 
 在私有控制端“接入节点”中填写该 IP、端口和 Token 即可开始统一下发实例。也可以直接读取节点服务器上的 `data/node_token.txt`。
 
+### 3.5 关闭 Linux 自动更新（默认开启的安装步骤）
+
+安装脚本默认会关闭 Linux 自动 APT 更新，避免 `unattended-upgrades` 在客户任务运行时升级 `libc6` / `containerd` 或触发服务重启：
+
+- 将 `/etc/apt/apt.conf.d/20auto-upgrades` 与 `/etc/apt/apt.conf.d/10periodic` 置为 `0`
+- 停止并禁用 `apt-daily.timer`、`apt-daily-upgrade.timer`、`apt-daily.service`、`apt-daily-upgrade.service`、`unattended-upgrades.service`
+- 写入 `/etc/needrestart/conf.d/99-fastai-no-auto-restart.conf`，让 needrestart 只列出待重启服务而不自动重启
+- 原配置会备份到 `/var/backups/fastai-apt/`
+
+仍可手动执行 `apt-get update && apt-get upgrade`；需要维护窗口时再重启相关服务。如果确实需要保留系统自动更新，可在安装时加 `--keep-auto-updates`；也可以单独重新执行：
+
+```bash
+sudo bash scripts/disable_auto_updates.sh
+```
+
+### 3.6 基础镜像 fastai/base:latest
+
+当前安装流程中，基础镜像是在**每个 GPU 节点本机**构建的，不是控制端构建，也不是所有节点共享：
+
+- 正常主机初始化路径：`scripts/install.sh ... --build-base` 会把 `--build-base` 传给 `scripts/setup_host.sh`，Docker daemon 启动后在本机执行
+  ```bash
+  docker -H unix:///run/fastai-docker.sock build \
+    -t fastai/base:latest \
+    --build-arg BASE_IMAGE=nvidia/cuda:13.0.0-base-ubuntu24.04 \
+    docker/base
+  ```
+- `--skip-host --build-base` 也会在本机使用独立 Docker socket 构建
+- 基础镜像基于 `nvidia/cuda:13.0.0-base-ubuntu24.04`，会安装 PyTorch、JupyterLab、SSH、Miniforge 等，构建会下载较多依赖，每台节点独立耗时/占空间
+- **不传 `--build-base` 时安装脚本不会自动构建基础镜像**，会在结束时提示缺少 `fastai/base:latest`；创建实例前需要自行构建或从镜像仓库拉取。推荐节点安装命令始终带上 `--build-base`
+- 控制端只负责下发实例请求，不保存或分发基础镜像；每个节点必须本地存在所需镜像（实例默认 `fastai/base:latest`）
+- 如果节点数量较多，后续可改为“构建一次并推送到私有镜像仓库，各节点拉取”，当前版本未内置镜像仓库配置
+
 ---
 
 ## 4. 硬件适配
@@ -341,8 +373,9 @@ FastAi-OpenSource/
 │   └── static/              # app.css / app.js / Chart.js
 ├── docker/base/             # 租户基础镜像（CUDA + PyTorch + SSH + Jupyter）
 ├── scripts/
-│   ├── install.sh           # 一键安装入口
+│   ├── install.sh           # 一键安装入口（默认关闭系统自动更新）
 │   ├── setup_host.sh        # 磁盘/配额/独立 Docker daemon 初始化
+│   ├── disable_auto_updates.sh # 关闭 APT 自动更新与 needrestart 自动重启
 │   ├── install_panel.sh     # 创建 venv、安装节点服务
 │   ├── fastai-quota         # root XFS 配额助手
 │   ├── fastai-gpu-power     # root GPU 功耗调节助手
