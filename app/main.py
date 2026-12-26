@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import tarfile
@@ -201,6 +202,7 @@ def page_context(request: Request, **extra: Any) -> dict:
         "public_host": settings.public_host,
         "username": get_admin_username(DB, settings),
         "public_url": public_url(),
+        "read_only_ui": settings.readonly_ui,
     }
     context.update(extra)
     return context
@@ -218,7 +220,44 @@ def get_instance_or_404(instance_id: str) -> dict:
     return instance
 
 
+def _node_token_from_request(request: Request) -> str:
+    supplied = request.headers.get("x-node-token", "").strip()
+    if not supplied:
+        authorization = request.headers.get("authorization", "").strip()
+        if authorization.lower().startswith("bearer "):
+            supplied = authorization[7:].strip()
+    return supplied
+
+
+def _node_token_valid(request: Request) -> bool:
+    expected = (settings.node_token or "").strip()
+    supplied = _node_token_from_request(request)
+    if not expected or not supplied:
+        return False
+    return secrets.compare_digest(supplied, expected)
+
+
+def verify_node_token(request: Request) -> None:
+    if not _node_token_valid(request):
+        raise HTTPException(
+            status_code=401,
+            detail="节点令牌无效，请在控制端填写该节点的接入 Token",
+        )
+
+
 def ensure_csrf(request: Request) -> None:
+    # The control plane authenticates with the per-node token instead of a
+    # browser session. It is allowed to call the same instance internals that
+    # the admin UI routes use.
+    if _node_token_valid(request):
+        return
+    if settings.readonly_ui and request.method.upper() not in {"GET", "HEAD", "OPTIONS"}:
+        allowed_paths = {"/api/settings", "/api/settings/password"}
+        if not request.url.path.startswith("/api/node/") and request.url.path not in allowed_paths:
+            raise HTTPException(
+                status_code=403,
+                detail="节点端为只读监控模式，实例与资源操作请通过控制端执行",
+            )
     check_csrf(request, request.headers.get("x-csrf-token"))
 
 
@@ -2316,6 +2355,245 @@ def api_change_password(request: Request, payload: PasswordChange):
         log.warning("could not update .env after password change: %s", exc)
     DB.add_event("修改管理员密码", "", ip=client_ip(request))
     return {"ok": True}
+
+
+# ----------------------------------------------------------------------
+# Rental history / revenue report
+# ----------------------------------------------------------------------
+def _parse_iso_utc(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        text = str(value).strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        parsed = datetime.fromisoformat(text)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def rental_report() -> dict:
+    """Build rental history and prorated revenue from local instance rows.
+
+    Revenue is intentionally an estimate: price_monthly / 30 * rental_days.
+    Active rentals are calculated up to now; completed rentals stop at
+    deleted_at. This keeps the report useful with the existing schema.
+    """
+    now = datetime.now(timezone.utc)
+    records: list[dict] = []
+    for item in DB.list_instances(include_deleted=True):
+        created = _parse_iso_utc(item.get("created_at")) or now
+        deleted = _parse_iso_utc(item.get("deleted_at"))
+        end = deleted or now
+        if end < created:
+            end = created
+        days = (end - created).total_seconds() / 86400.0
+        monthly = float(item.get("price_monthly") or 0)
+        revenue = monthly * days / 30.0
+        is_active = item.get("deleted_at") is None
+        gpu_ids = [int(value) for value in (item.get("gpu_ids") or [])]
+        pool = settings.pool_for_path(item.get("workspace_path") or "")
+        records.append(
+            {
+                "id": item.get("id"),
+                "name": item.get("name") or "",
+                "customer_name": item.get("customer_name") or "",
+                "customer_contact": item.get("customer_contact") or "",
+                "status": item.get("status") or ("deleted" if not is_active else "unknown"),
+                "rental_state": "active" if is_active else "completed",
+                "gpu_ids": gpu_ids,
+                "gpu_label": (
+                    "无 GPU"
+                    if not gpu_ids
+                    else f"GPU{', GPU'.join(str(value) for value in gpu_ids)}"
+                ),
+                "cpu_cores": item.get("cpu_cores"),
+                "memory_gb": item.get("memory_gb"),
+                "disk_gb": item.get("disk_gb"),
+                "image": item.get("image") or "",
+                "price_monthly": round(monthly, 2),
+                "created_at": item.get("created_at"),
+                "deleted_at": item.get("deleted_at"),
+                "expires_at": item.get("expires_at"),
+                "rental_days": round(days, 2),
+                "estimated_revenue": round(revenue, 2),
+                "expired": is_expired(item.get("expires_at")),
+                "days_left": days_left(item.get("expires_at")),
+                "storage_pool": pool["id"] if pool else "",
+                "notes": item.get("notes") or "",
+            }
+        )
+    records.sort(key=lambda row: row.get("created_at") or "", reverse=True)
+    active_records = [row for row in records if row["rental_state"] == "active"]
+    completed_records = [row for row in records if row["rental_state"] == "completed"]
+    summary = {
+        "currency": settings.currency,
+        "total_records": len(records),
+        "active_rentals": len(active_records),
+        "completed_rentals": len(completed_records),
+        "active_monthly_revenue": round(
+            sum(float(row["price_monthly"]) for row in active_records), 2
+        ),
+        "active_estimated_revenue": round(
+            sum(float(row["estimated_revenue"]) for row in active_records), 2
+        ),
+        "completed_revenue": round(
+            sum(float(row["estimated_revenue"]) for row in completed_records), 2
+        ),
+        "total_estimated_revenue": round(
+            sum(float(row["estimated_revenue"]) for row in records), 2
+        ),
+        "as_of": now.isoformat(timespec="seconds"),
+        "revenue_method": "按 price_monthly / 30 天 × 租赁天数估算；进行中实例计算至当前时间，已删除实例计算至删除时间。",
+    }
+    return {"summary": summary, "records": records}
+
+
+@app.get("/api/rentals", dependencies=[Depends(api_auth)])
+def api_rentals():
+    return rental_report()
+
+
+@app.get("/api/node/connection", dependencies=[Depends(api_auth)])
+def api_node_connection():
+    scheme = "https" if settings.tls else "http"
+    api_url = f"{scheme}://{settings.public_host}:{settings.panel_port}"
+    return {
+        "node_id": settings.node_id,
+        "node_name": settings.node_name,
+        "node_token": settings.node_token,
+        "api_url": api_url,
+        "panel_url": api_url,
+        "public_host": settings.public_host,
+        "panel_port": settings.panel_port,
+        "read_only_ui": settings.readonly_ui,
+        "readonly": settings.readonly_ui,
+        "auth_header": "X-Node-Token",
+        "message": "在控制端添加节点时填写此地址与 Token。请像密码一样保管 Token。",
+    }
+
+
+# ----------------------------------------------------------------------
+# Control-plane node API (machine-to-machine, per-node token)
+# ----------------------------------------------------------------------
+@app.get("/api/node/info", dependencies=[Depends(verify_node_token)])
+def node_info():
+    overview = MONITOR.overview()
+    report = rental_report()
+    return {
+        "ok": True,
+        "node_id": settings.node_id,
+        "node_name": settings.node_name,
+        "version": VERSION,
+        "panel_title": settings.panel_title,
+        "public_host": settings.public_host,
+        "panel_port": settings.panel_port,
+        "tls": settings.tls,
+        "read_only_ui": settings.readonly_ui,
+        "currency": settings.currency,
+        "default_image": settings.default_image,
+        "host": overview.get("host") or {},
+        "gpus": overview.get("gpus") or [],
+        "topology": overview.get("topology") or {},
+        "driver": overview.get("driver") or {},
+        "docker": overview.get("docker") or {},
+        "capacity": capacity_snapshot(),
+        "quota": overview.get("quota") or {},
+        "alerts": overview.get("alerts") or [],
+        "rental_summary": report["summary"],
+        "timestamp": overview.get("timestamp") or time.time(),
+    }
+
+
+@app.get("/api/node/instances", dependencies=[Depends(verify_node_token)])
+def node_instances():
+    return api_instances()
+
+
+@app.post("/api/node/instances", dependencies=[Depends(verify_node_token)])
+def node_create_instance(request: Request, payload: InstanceCreate):
+    return api_create_instance(request, payload)
+
+
+@app.get("/api/node/instances/{instance_id}", dependencies=[Depends(verify_node_token)])
+def node_instance(instance_id: str):
+    return api_instance(instance_id)
+
+
+@app.patch("/api/node/instances/{instance_id}", dependencies=[Depends(verify_node_token)])
+def node_update_instance(
+    request: Request, instance_id: str, payload: InstanceUpdate
+):
+    return api_update_instance(request, instance_id, payload)
+
+
+@app.post(
+    "/api/node/instances/{instance_id}/resize",
+    dependencies=[Depends(verify_node_token)],
+)
+def node_resize_instance(
+    request: Request, instance_id: str, payload: InstanceResize
+):
+    return api_resize_instance(request, instance_id, payload)
+
+
+@app.post(
+    "/api/node/instances/{instance_id}/start",
+    dependencies=[Depends(verify_node_token)],
+)
+def node_start_instance(request: Request, instance_id: str):
+    return api_start_instance(request, instance_id)
+
+
+@app.post(
+    "/api/node/instances/{instance_id}/stop",
+    dependencies=[Depends(verify_node_token)],
+)
+def node_stop_instance(request: Request, instance_id: str):
+    return api_stop_instance(request, instance_id)
+
+
+@app.post(
+    "/api/node/instances/{instance_id}/restart",
+    dependencies=[Depends(verify_node_token)],
+)
+def node_restart_instance(request: Request, instance_id: str):
+    return api_restart_instance(request, instance_id)
+
+
+@app.delete("/api/node/instances/{instance_id}", dependencies=[Depends(verify_node_token)])
+def node_delete_instance(
+    request: Request, instance_id: str, keep_data: bool = Query(False)
+):
+    return api_delete_instance(request, instance_id, keep_data)
+
+
+@app.post(
+    "/api/node/instances/{instance_id}/reset-secret",
+    dependencies=[Depends(verify_node_token)],
+)
+def node_reset_secret(
+    request: Request, instance_id: str, payload: SecretReset | None = None
+):
+    return api_reset_secret(request, instance_id, payload)
+
+
+@app.get(
+    "/api/node/instances/{instance_id}/logs",
+    dependencies=[Depends(verify_node_token)],
+)
+def node_instance_logs(
+    instance_id: str, tail: int = Query(200, ge=1, le=5000)
+):
+    return api_instance_logs(instance_id, tail)
+
+
+@app.get("/api/node/rentals", dependencies=[Depends(verify_node_token)])
+def node_rentals():
+    return rental_report()
 
 
 # ----------------------------------------------------------------------

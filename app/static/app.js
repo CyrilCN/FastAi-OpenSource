@@ -28,6 +28,9 @@
     workspaceFilter: 'all',
     stress: null,
     stressHistory: null,
+    rentals: null,
+    nodeConnection: null,
+    readOnly: false,
     stressRange: 30,
     stressTimer: null,
     stressBusy: false,
@@ -60,6 +63,7 @@
     workspaces: ['工作区', '所有用户工作区状态、容量与删除管理'],
     gpu: ['GPU 拓扑', 'NVLink 互联、显存与进程分配'],
     stress: ['压力测试', '手动开关 GPU 满载压测，查看负载与温度曲线'],
+    rentals: ['出租记录', '出租历史与按天折算的估算收益'],
     images: ['镜像', '拉取镜像，构建带 SSH / Jupyter 的租户基础镜像'],
     system: ['系统', '主机、磁盘、Docker 与服务运行状态'],
     settings: ['设置', '面板信息、连接地址与管理员密码'],
@@ -435,6 +439,14 @@
   // ------------------------------------------------------------------
   // Render: shared pieces
   // ------------------------------------------------------------------
+  function applyReadOnlyMeta(data) {
+    const readOnly = Boolean(data?.meta?.read_only_ui);
+    state.readOnly = readOnly;
+    document.body.classList.toggle('node-readonly', readOnly);
+    const createButton = $('#create-btn');
+    if (createButton) createButton.hidden = readOnly;
+  }
+
   function renderAlerts(alerts) {
     if (!alerts || !alerts.length) return '';
     return alerts.map((alert) => `
@@ -1897,12 +1909,95 @@
     updateSidebarStatus();
   }
 
+  async function renderRentals(force = false) {
+    const root = $('#view-root');
+    if (!root) return;
+    if (!state.rentals || force) {
+      state.renderedView = 'rentals';
+      root.innerHTML = '<div class="loading-state"><span class="spinner"></span><span>正在统计出租记录与收益…</span></div>';
+      try {
+        state.rentals = await api('/api/rentals');
+      } catch (error) {
+        root.innerHTML = `<div class="alert alert-danger"><span class="alert-dot"></span><div class="alert-body"><strong>无法读取出租记录</strong><div class="alert-detail">${escapeHtml(error.message)}</div></div></div>`;
+        return;
+      }
+      if (state.view !== 'rentals') return;
+    }
+    state.renderedView = 'rentals';
+    const data = state.rentals || {};
+    const summary = data.summary || {};
+    const records = data.records || [];
+    const currency = summary.currency || state.overview?.meta?.currency || '¥';
+    const money = (value) => `${currency}${Number(value || 0).toFixed(2)}`;
+    const statusLabel = (record) => {
+      if (record.rental_state === 'active') return `<span class="pill pill-success"><span class="dot"></span>出租中</span>`;
+      return `<span class="pill pill-muted"><span class="dot"></span>已结束</span>`;
+    };
+    root.innerHTML = `
+      <div class="kpi-grid">
+        <div class="kpi">
+          <div class="kpi-top"><span class="kpi-label">累计估算收益</span><span class="kpi-icon" style="color:var(--success);background:var(--success-soft)">${icon('chart')}</span></div>
+          <div class="kpi-value">${money(summary.total_estimated_revenue)}</div>
+          <div class="kpi-sub"><span>全部出租记录 · 按 30 天折算</span></div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-top"><span class="kpi-label">当前月租总额</span><span class="kpi-icon" style="color:var(--accent);background:var(--accent-soft)">${icon('server')}</span></div>
+          <div class="kpi-value">${money(summary.active_monthly_revenue)}</div>
+          <div class="kpi-sub"><span>${summary.active_rentals || 0} 个进行中实例</span></div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-top"><span class="kpi-label">进行中折算收益</span><span class="kpi-icon" style="color:var(--violet);background:var(--violet-soft)">${icon('clock')}</span></div>
+          <div class="kpi-value">${money(summary.active_estimated_revenue)}</div>
+          <div class="kpi-sub"><span>计算至 ${escapeHtml(formatDateTime(summary.as_of))}</span></div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-top"><span class="kpi-label">已结束收益</span><span class="kpi-icon" style="color:var(--warning);background:var(--warning-soft)">${icon('check')}</span></div>
+          <div class="kpi-value">${money(summary.completed_revenue)}</div>
+          <div class="kpi-sub"><span>${summary.completed_rentals || 0} 条已结束记录</span></div>
+        </div>
+      </div>
+      <section class="card section-gap">
+        <div class="card-header">
+          <div><h2>出租历史记录</h2><p>${escapeHtml(summary.revenue_method || '按 price_monthly / 30 天 × 租赁天数估算')}</p></div>
+          <div class="card-actions"><button class="btn btn-sm" data-action="refresh-rentals">${icon('refresh')}刷新</button></div>
+        </div>
+        <div class="card-body">
+          <div class="table-wrap">
+            <table class="data">
+              <thead><tr><th>实例 / 客户</th><th>状态</th><th>GPU</th><th>月费</th><th>开始时间</th><th>结束 / 状态</th><th>租赁天数</th><th class="right">估算收益</th></tr></thead>
+              <tbody>
+                ${records.length ? records.map((record) => `
+                  <tr>
+                    <td><div class="cell-main"><strong>${escapeHtml(record.name)}</strong><span>${escapeHtml(record.customer_name || '')}${record.customer_contact ? ' · ' + escapeHtml(record.customer_contact) : ''}</span></div></td>
+                    <td>${statusLabel(record)}</td>
+                    <td><div class="gpu-chips">${record.gpu_label ? `<span class="link-chip">${escapeHtml(record.gpu_label)}</span>` : '<span class="muted">无 GPU</span>'}</div></td>
+                    <td>${record.price_monthly ? money(record.price_monthly) : '—'}</td>
+                    <td>${escapeHtml(formatDateTime(record.created_at))}</td>
+                    <td>${record.deleted_at ? escapeHtml(formatDateTime(record.deleted_at)) : (record.expires_at ? `到期 ${escapeHtml(formatDateTime(record.expires_at))}` : '进行中')}</td>
+                    <td>${fmtNum(record.rental_days, 1)} 天</td>
+                    <td class="right"><strong>${money(record.estimated_revenue)}</strong></td>
+                  </tr>
+                `).join('') : '<tr><td colspan="8"><div class="table-empty"><div class="empty-icon">' + icon('chart') + '</div><h3>暂无出租记录</h3><p>创建实例并填写月费后，这里会显示出租历史与估算收益。</p></div></td></tr>'}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    `;
+    updateSidebarStatus();
+  }
+
   async function renderSettings(force = false) {
     const root = $('#view-root');
-    if (!state.settings || force) {
+    if (!state.settings || !state.nodeConnection || force) {
       root.innerHTML = '<div class="loading-state"><span class="spinner"></span><span>正在读取设置…</span></div>';
       try {
-        state.settings = await api('/api/settings');
+        const results = await Promise.all([
+          api('/api/settings'),
+          api('/api/node/connection').catch(() => null),
+        ]);
+        state.settings = results[0];
+        state.nodeConnection = results[1];
       } catch (error) {
         root.innerHTML = `<div class="alert alert-danger"><span class="alert-dot"></span><div class="alert-body"><strong>无法读取设置</strong><div class="alert-detail">${escapeHtml(error.message)}</div></div></div>`;
         return;
@@ -1911,11 +2006,28 @@
     const data = state.settings;
     const editable = data.editable || {};
     const settings = data.settings || {};
+    const nodeConnection = state.nodeConnection || {};
     state.renderedView = 'settings';
     root.innerHTML = `
+      ${nodeConnection.node_token ? `
+      <div class="settings-section">
+        <section class="card node-connection-card">
+          <div class="card-header"><div><h2>控制端接入信息</h2><p>在控制端添加节点时填写此节点地址与 Token；节点网页仅保留只读监控。</p></div><span class="pill pill-purple">节点模式</span></div>
+          <div class="card-body">
+            <dl class="kv-list">
+              <dt>节点 ID</dt><dd class="mono">${escapeHtml(nodeConnection.node_id || '')}</dd>
+              <dt>节点名称</dt><dd>${escapeHtml(nodeConnection.node_name || '')}</dd>
+              <dt>节点 API 地址</dt><dd class="mono">${escapeHtml(nodeConnection.api_url || '')}</dd>
+              <dt>接入 Token</dt><dd><span class="inline-code mono">${escapeHtml(nodeConnection.node_token || '')}</span> <button class="btn btn-sm" data-copy="${escapeAttr(nodeConnection.node_token || '')}">${icon('copy')}复制 Token</button></dd>
+            </dl>
+            <p class="hint mt-12">${escapeHtml(nodeConnection.message || '')} 节点 API 监听在面板端口，请只通过局域网 / VPN 暴露，并在控制端妥善保管 Token。</p>
+          </div>
+        </section>
+      </div>` : ''}
+
       <div class="settings-section">
         <section class="card">
-          <div class="card-header"><div><h2>面板设置</h2><p>修改后立即生效</p></div><span class="pill pill-muted">单管理员</span></div>
+          <div class="card-header"><div><h2>面板设置</h2><p>修改后立即生效</p></div><span class="pill pill-muted">节点本地</span></div>
           <div class="card-body">
             <form data-form="settings">
               <div class="form-grid">
@@ -3100,6 +3212,18 @@
       `;
     }
     if (tab === 'notes') {
+      if (state.readOnly) {
+        return `
+          <dl class="kv-list">
+            <dt>客户名称</dt><dd>${escapeHtml(instance.customer_name || '—')}</dd>
+            <dt>联系方式</dt><dd>${escapeHtml(instance.customer_contact || '—')}</dd>
+            <dt>月费</dt><dd>${instance.price_monthly == null ? '—' : `${escapeHtml(state.overview?.meta?.currency || '¥')}${instance.price_monthly}`}</dd>
+            <dt>到期时间</dt><dd>${escapeHtml(formatDateTime(instance.expires_at))}（北京时间）</dd>
+            <dt>备注</dt><dd style="white-space:pre-wrap">${escapeHtml(instance.notes || '—')}</dd>
+          </dl>
+          <p class="hint mt-12">节点端为只读监控模式；客户、到期时间与资源调整请由控制端统一修改。</p>
+        `;
+      }
       return `
         <form data-form="edit-instance" data-id="${instance.id}">
           <div class="form-grid">
@@ -3466,6 +3590,7 @@
       await refreshOverview();
       if (state.view === 'workspaces') await loadWorkspaces(true);
       if (state.view === 'stress') await loadStressPage(true);
+      if (state.view === 'rentals') await renderRentals(true);
       if (state.view === 'images') await renderImages(true);
       if (state.view === 'system') await renderSystem(true);
       if (state.view === 'settings') await renderSettings(true);
@@ -3481,6 +3606,7 @@
       const data = await api('/api/overview');
       state.overview = data;
       state.lastMessage = Date.now();
+      applyReadOnlyMeta(data);
       setLive(true);
       updateSidebarStatus();
       renderCurrent();
@@ -3514,6 +3640,7 @@
       case 'workspaces': renderWorkspaces(); break;
       case 'gpu': renderGpu(); break;
       case 'stress': renderStress(); break;
+      case 'rentals': renderRentals(); break;
       case 'images': renderImages(); break;
       case 'system': renderSystem(); break;
       case 'settings': renderSettings(); break;
@@ -3544,6 +3671,7 @@
         const data = JSON.parse(event.data);
         state.overview = data;
         state.lastMessage = Date.now();
+        applyReadOnlyMeta(data);
         setLive(true);
         updateSidebarStatus();
         renderCurrent();
@@ -3603,8 +3731,20 @@
     event.preventDefault();
     const action = actionButton.dataset.action;
     const id = actionButton.dataset.id;
+    const readonlyBlocked = new Set([
+      'create', 'start-instance', 'stop-instance', 'restart-instance', 'delete-instance',
+      'confirm-delete', 'reset-secret', 'confirm-reset-secret', 'edit-expiry', 'expiry-add',
+      'expiry-clear', 'edit-power', 'confirm-power', 'config-idle', 'toggle-idle', 'resize',
+      'recommend-resize-gpu', 'recommend-gpu', 'use-image', 'pull-image', 'confirm-pull',
+      'build-base', 'confirm-build', 'backup', 'delete-workspace', 'confirm-delete-workspace',
+    ]);
+    if (state.readOnly && readonlyBlocked.has(action)) {
+      toast('节点端为只读监控模式，请在控制端执行此操作', 'warning');
+      return;
+    }
     if (action === 'create') { openCreateModal(); return; }
     if (action === 'refresh') { refreshAll(); return; }
+    if (action === 'refresh-rentals') { renderRentals(true); return; }
     if (action === 'refresh-stress') { loadStressPage(true); return; }
     if (action === 'refresh-workspaces') { loadWorkspaces(true); return; }
     if (action === 'delete-workspace') { openWorkspaceDeleteModal(actionButton.dataset.path || ''); return; }
@@ -3688,10 +3828,12 @@
       renderWorkspacesTable();
     }
     if (target.matches('[data-stress-toggle]')) {
+      if (state.readOnly) { target.checked = !target.checked; toast('节点端为只读监控模式，请在控制端执行压测', 'warning'); return; }
       toggleStressGpu(Number(target.dataset.stressToggle), target.checked);
       return;
     }
     if (target.id === 'stress-master-toggle') {
+      if (state.readOnly) { target.checked = !target.checked; toast('节点端为只读监控模式，请在控制端执行压测', 'warning'); return; }
       toggleStressAll(target.checked);
       return;
     }
@@ -3711,6 +3853,10 @@
     if (!form) return;
     event.preventDefault();
     const kind = form.dataset.form;
+    if (state.readOnly && !['settings', 'password'].includes(kind)) {
+      toast('节点端为只读监控模式，请在控制端执行此操作', 'warning');
+      return;
+    }
     if (kind === 'create-instance') { await submitCreate(form); return; }
     if (kind === 'edit-expiry') { await submitExpiry(form); return; }
     if (kind === 'gpu-power') { await submitPower(form.dataset.id); return; }
@@ -3796,7 +3942,10 @@
     document.addEventListener('keydown', handleKeydown);
     $('#mobile-menu')?.addEventListener('click', openSidebar);
     $('#sidebar-backdrop')?.addEventListener('click', closeSidebar);
-    $('#create-btn')?.addEventListener('click', openCreateModal);
+    $('#create-btn')?.addEventListener('click', () => {
+      if (state.readOnly) { toast('节点端为只读监控模式，请在控制端创建实例', 'warning'); return; }
+      openCreateModal();
+    });
     $('#refresh-btn')?.addEventListener('click', refreshAll);
     const hash = window.location.hash.replace(/^#\/?/, '');
     const initialView = VIEW_META[hash] ? hash : 'dashboard';

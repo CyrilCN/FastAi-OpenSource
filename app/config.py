@@ -94,6 +94,24 @@ def _ensure_secret(base_dir: Path) -> str:
     return value
 
 
+def _ensure_node_token(data_dir: Path) -> str:
+    from_env = os.getenv("FASTAI_NODE_TOKEN", "").strip()
+    if from_env:
+        return from_env
+    token_file = data_dir / "node_token.txt"
+    if token_file.exists():
+        value = token_file.read_text().strip()
+        if value:
+            return value
+    value = secrets.token_urlsafe(32)
+    token_file.write_text(value + "\n")
+    try:
+        token_file.chmod(0o600)
+    except OSError:
+        pass
+    return value
+
+
 @dataclass(slots=True)
 class Settings:
     base_dir: Path = BASE_DIR
@@ -105,6 +123,10 @@ class Settings:
     docker_socket: str = "unix:///run/fastai-docker.sock"
     data_root: Path = field(default_factory=lambda: Path("/mnt/fastai-data/fastai"))
     extra_workspace_roots: tuple[Path, ...] = ()
+    node_id: str = field(default_factory=socket.gethostname)
+    node_name: str = field(default_factory=socket.gethostname)
+    node_token: str = ""
+    readonly_ui: bool = True
     panel_host: str = "0.0.0.0"
     panel_port: int = 8787
     public_host: str = field(default_factory=default_lan_ip)
@@ -157,6 +179,9 @@ class Settings:
             for item in os.getenv("FASTAI_EXTRA_WORKSPACE_ROOTS", "").split(":")
             if item.strip()
         )
+        host_name = socket.gethostname()
+        node_id = os.getenv("FASTAI_NODE_ID", host_name).strip() or host_name
+        node_name = os.getenv("FASTAI_NODE_NAME", host_name).strip() or host_name
         detected_cores, _logical, detected_tpc, detected_sockets = detect_cpu_info()
         cpu_total = env_int("FASTAI_CPU_TOTAL", detected_cores)
         cpu_threads_per_core = env_int(
@@ -175,6 +200,10 @@ class Settings:
             docker_socket=os.getenv("FASTAI_DOCKER_SOCKET", "unix:///run/fastai-docker.sock").strip(),
             data_root=data_root,
             extra_workspace_roots=extra_roots,
+            node_id=node_id,
+            node_name=node_name,
+            node_token=_ensure_node_token(data_dir),
+            readonly_ui=env_bool("FASTAI_READONLY_UI", True),
             panel_host=os.getenv("FASTAI_PANEL_HOST", "0.0.0.0"),
             panel_port=env_int("FASTAI_PANEL_PORT", 8787),
             public_host=os.getenv("FASTAI_PUBLIC_HOST", default_lan_ip()).strip(),
@@ -383,6 +412,9 @@ class Settings:
     def as_public_dict(self) -> dict:
         return {
             "panel_title": self.panel_title,
+            "node_id": self.node_id,
+            "node_name": self.node_name,
+            "read_only_ui": self.readonly_ui,
             "public_host": self.public_host,
             "panel_port": self.panel_port,
             "tls": self.tls,
