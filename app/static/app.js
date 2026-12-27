@@ -2356,7 +2356,7 @@
                 <label class="field"><span>对外连接地址</span><input name="public_host" value="${escapeAttr(editable.public_host || '')}" maxlength="200" placeholder="域名或公网 IP"><span class="hint">用于生成 SSH / Jupyter 连接信息，不改变实际监听地址。</span></label>
                 <label class="field"><span>默认镜像</span><input name="default_image" value="${escapeAttr(editable.default_image || '')}" maxlength="300"></label>
                 <label class="field"><span>货币符号</span><input name="currency" value="${escapeAttr(editable.currency || '')}" maxlength="8"></label>
-                <label class="checkbox span-2"><input type="checkbox" name="auto_stop_expired" ${editable.auto_stop_expired ? 'checked' : ''}><span>到期后自动停止实例（每小时检查一次）</span></label>
+                <label class="checkbox span-2"><input type="checkbox" name="auto_stop_expired" ${editable.auto_stop_expired ? 'checked' : ''}><span>到期后自动停止实例（约每 30 秒检查一次，默认开启）</span></label>
               </div>
               <div class="flex gap-8 mt-16"><button type="submit" class="btn btn-primary">${icon('check')}保存设置</button></div>
             </form>

@@ -331,7 +331,10 @@ curl -H "X-Node-Token: $FASTAI_NODE_TOKEN" \
 | `FASTAI_BASE_IMAGE_ARG` | `nvidia/cuda:13.0.0-base-ubuntu24.04` | 构建基础镜像的 CUDA base |
 | `FASTAI_STRESS_IMAGE` | `fastai/base:latest` | 压力测试镜像（需含 Python + PyTorch） |
 | `FASTAI_STRESS_MATRIX_SIZE` | `8192` | 压测矩阵维度 |
-| `FASTAI_AUTO_STOP_EXPIRED` | `0` | 是否开启到期自动停止 |
+| `FASTAI_AUTO_STOP_EXPIRED` | `1` | 是否开启到期自动停止（默认开启） |
+
+- 到期自动停止默认开启：节点内置监控约每 30 秒检查一次，只停止已到期且运行中的实例容器，并将状态更新为“已停止”，不会删除实例或 `/workspace` 数据；停止后 GPU 分配仍保留在该实例上，删除实例或调整资源后释放。
+- 如需关闭，可将 `.env` 改为 `FASTAI_AUTO_STOP_EXPIRED=0` 并重启；若节点数据库已保存过设置项 `auto_stop_expired`，数据库值优先于 `.env`，需同步改为 `0`（或在可写节点网页设置中取消勾选后保存）。
 
 修改 `.env` 后执行 `sudo systemctl restart fastai-panel`。
 

@@ -157,7 +157,7 @@ class Settings:
     stress_image: str = "fastai/base:latest"
     stress_matrix_size: int = 8192
     session_hours: int = 168
-    auto_stop_expired: bool = False
+    auto_stop_expired: bool = True
     currency: str = "¥"
     max_instances: int = 50
     dev_mode: bool = False
@@ -236,7 +236,7 @@ class Settings:
             stress_image=os.getenv("FASTAI_STRESS_IMAGE", "fastai/base:latest").strip(),
             stress_matrix_size=env_int("FASTAI_STRESS_MATRIX_SIZE", 8192),
             session_hours=env_int("FASTAI_SESSION_HOURS", 168),
-            auto_stop_expired=env_bool("FASTAI_AUTO_STOP_EXPIRED", False),
+            auto_stop_expired=env_bool("FASTAI_AUTO_STOP_EXPIRED", True),
             currency=os.getenv("FASTAI_CURRENCY", "¥").strip(),
             max_instances=env_int("FASTAI_MAX_INSTANCES", 50),
             dev_mode=env_bool("FASTAI_DEV_MODE", False),
